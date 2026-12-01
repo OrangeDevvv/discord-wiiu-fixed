@@ -329,9 +329,7 @@ void App::run() {
         render();
         if (!client_->init()) {
             WHBLogPrint("Discord client init failed");
-            error_msg_ = "Could not connect to Discord.
-Check your network and token,
-then restart the app.";
+            error_msg_ = "Could not connect to Discord.\nCheck your network and token,\nthen restart the app.";
             state_ = AppState::ERROR;
         }
     }
