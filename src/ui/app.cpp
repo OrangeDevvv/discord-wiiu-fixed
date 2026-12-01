@@ -297,6 +297,24 @@ void App::run() {
         if (load_fonts(FONT_PATHS[i])) { fonts_ok = true; break; }
     }
     if (!fonts_ok) {
+        // Fallback: Wii U built-in shared system font (always present on the console)
+        void *sys_font = nullptr;
+        uint32_t sys_size = 0;
+        if (OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &sys_font, &sys_size) &&
+            sys_font && sys_size) {
+            auto open_sys = [&](int pt) {
+                return TTF_OpenFontRW(SDL_RWFromConstMem(sys_font, (int)sys_size), 1, pt);
+            };
+            draw_.font_sm   = open_sys(FONT_SIZE_SM);
+            draw_.font_md   = open_sys(FONT_SIZE_MD);
+            draw_.font_lg   = open_sys(FONT_SIZE_LG);
+            draw_.font_bold = open_sys(FONT_SIZE_MD);
+            if (draw_.font_bold) TTF_SetFontStyle(draw_.font_bold, TTF_STYLE_BOLD);
+            fonts_ok = draw_.font_md != nullptr;
+            if (fonts_ok) WHBLogPrint("Using Wii U system font fallback");
+        }
+    }
+    if (!fonts_ok) {
         WHBLogPrint("No font found. Place font.ttf at /vol/external01/wiiu/discord_wiiu/font.ttf");
         state_ = AppState::ERROR;
         error_msg_ = "Missing font.ttf\nPlace font at:\n/vol/external01/wiiu/discord_wiiu/font.ttf";
@@ -304,6 +322,19 @@ void App::run() {
 
     SDL_StopTextInput();  // ensure keyboard is hidden at startup
     last_frame_ = SDL_GetTicks();
+
+    // Connect to Discord only after the window is visible. Draw a loading frame
+    // first so the user never sees a black screen while the network blocks.
+    if (client_ && fonts_ok) {
+        render();
+        if (!client_->init()) {
+            WHBLogPrint("Discord client init failed");
+            error_msg_ = "Could not connect to Discord.
+Check your network and token,
+then restart the app.";
+            state_ = AppState::ERROR;
+        }
+    }
 
     while (WHBProcIsRunning()) {
         update();

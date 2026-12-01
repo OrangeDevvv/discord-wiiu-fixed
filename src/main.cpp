@@ -62,12 +62,8 @@ static int run_app() {
     {
         UI::App app(client);
 
-        if (client && !client->init()) {
-            WHBLogPrint("Discord client init failed");
-            TTF_Quit();
-            SDL_Quit();
-            return 1;
-        }
+        // Note: client->init() is performed inside App::run() once the window
+        // is up, so a slow/failed connection shows a screen instead of a black one.
 
         app.run();
 
