@@ -40,7 +40,6 @@ static std::string load_token() {
     return {};
 }
 
-// Returns 0 on clean exit
 static int run_app() {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) < 0) {
         WHBLogPrintf("SDL_Init: %s", SDL_GetError());
@@ -52,7 +51,6 @@ static int run_app() {
         return 1;
     }
 
-    // Load token from SD card. If absent, App starts in Remote Auth (QR login) mode.
     std::string token = load_token();
 
     std::shared_ptr<Discord::Client> client;
@@ -62,12 +60,8 @@ static int run_app() {
     {
         UI::App app(client);
 
-        // Note: client->init() is performed inside App::run() once the window
-        // is up, so a slow/failed connection shows a screen instead of a black one.
-
         app.run();
 
-        // Shutdown whichever client is active (may have been created during login)
         auto active = app.get_client();
         if (active) active->shutdown();
     }
@@ -82,14 +76,11 @@ int main(int argc, char **argv) {
     WHBLogUdpInit();
     WHBLogPrint("Discord Wii U v0.2.2 starting");
 
-    // Network
     ACInitialize();
     ACConnect();
 
-    // SSL
     NSSLInit();
 
-    // curl
     curl_global_init(CURL_GLOBAL_ALL);
 
     int ret = run_app();

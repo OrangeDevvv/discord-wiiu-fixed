@@ -86,4 +86,4 @@ std::string RestClient::del(const std::string &endpoint) {
     return request("DELETE", endpoint, {});
 }
 
-} // namespace Discord
+}

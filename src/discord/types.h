@@ -9,8 +9,8 @@ struct User {
     std::string id;
     std::string username;
     std::string discriminator;
-    std::string global_name;   // display name (empty for bots / old accounts)
-    std::string avatar;        // avatar hash; empty = no custom avatar
+    std::string global_name;
+    std::string avatar;
     bool bot = false;
 };
 
@@ -45,7 +45,7 @@ struct Channel {
 struct Attachment {
     std::string id;
     std::string filename;
-    std::string content_type;  // MIME type from Discord API ("image/png", "video/mp4", …)
+    std::string content_type;
     std::string url;
     int size = 0;
 };
@@ -68,4 +68,4 @@ struct TypingEvent {
     uint64_t timestamp = 0;
 };
 
-} // namespace Discord
+}

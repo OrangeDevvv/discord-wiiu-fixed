@@ -13,8 +13,8 @@ namespace Discord {
 enum class RemoteAuthState {
     IDLE,
     CONNECTING,
-    WAITING_SCAN,     // QR fingerprint ready, waiting for mobile scan
-    WAITING_CONFIRM,  // Mobile scanned, waiting for approval tap
+    WAITING_SCAN,
+    WAITING_CONFIRM,
     DONE,
     FAILED,
 };
@@ -31,7 +31,7 @@ public:
     std::string fingerprint()   const;
     std::string token()         const;
     std::string error_msg()     const;
-    std::string user_tag()      const;  // username shown after scan
+    std::string user_tag()      const;
 
 private:
     void        run();
@@ -61,4 +61,4 @@ private:
     std::string user_tag_;
 };
 
-} // namespace Discord
+}

@@ -26,7 +26,7 @@ enum class GatewayEventType {
 
 struct GatewayEvent {
     GatewayEventType type = GatewayEventType::UNKNOWN;
-    std::string raw_json;  // full "d" payload as JSON string
+    std::string raw_json;
     std::string event_name;
     int sequence = -1;
 };
@@ -69,4 +69,4 @@ private:
     std::condition_variable cv_;
 };
 
-} // namespace Discord
+}

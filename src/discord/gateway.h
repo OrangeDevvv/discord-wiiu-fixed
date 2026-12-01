@@ -9,7 +9,6 @@
 
 namespace Discord {
 
-// Gateway opcodes
 enum class GatewayOp : int {
     DISPATCH          = 0,
     HEARTBEAT         = 1,
@@ -24,7 +23,6 @@ enum class GatewayOp : int {
     HEARTBEAT_ACK     = 11,
 };
 
-// Intents bitmask
 static constexpr int INTENT_GUILDS           = 1 << 0;
 static constexpr int INTENT_GUILD_MESSAGES   = 1 << 9;
 static constexpr int INTENT_GUILD_REACTIONS  = 1 << 10;
@@ -74,8 +72,7 @@ private:
     std::chrono::steady_clock::time_point next_heartbeat_;
     bool heartbeat_ack_received_    = true;
 
-    // Reassembly buffer for fragmented WS frames
     std::string frag_buf_;
 };
 
-} // namespace Discord
+}

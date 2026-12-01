@@ -34,7 +34,7 @@ void Renderer::draw_rect(int x, int y, int w, int h, SDL_Color col, int thicknes
 }
 
 void Renderer::fill_rounded_rect(int x, int y, int w, int h, int r, SDL_Color col) {
-    // Simple filled rounded rect via three rects + four circle corners
+
     SDL_SetRenderDrawColor(renderer_, col.r, col.g, col.b, col.a);
     SDL_Rect center = { x + r, y,     w - 2*r, h };
     SDL_Rect left   = { x,     y + r, r,       h - 2*r };
@@ -94,7 +94,6 @@ std::vector<std::string> Renderer::wrap_text(const std::string &text, int max_wi
     std::vector<std::string> lines;
     if (!font || text.empty()) return lines;
 
-    // Split by existing newlines first
     std::string remaining = text;
     std::string current_line;
 
@@ -111,10 +110,10 @@ std::vector<std::string> Renderer::wrap_text(const std::string &text, int max_wi
                 line = test;
             } else {
                 if (!line.empty()) lines.push_back(line);
-                // Check if single word fits
+
                 TTF_SizeUTF8(font, word.c_str(), &w, &h);
                 if (w > max_width) {
-                    // Force-break long word
+
                     std::string partial;
                     for (char c : word) {
                         std::string test2 = partial + c;
@@ -145,4 +144,4 @@ std::vector<std::string> Renderer::wrap_text(const std::string &text, int max_wi
     return lines;
 }
 
-} // namespace UI
+}

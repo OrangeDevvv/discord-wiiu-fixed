@@ -20,15 +20,12 @@
 #include <sys/stat.h>
 #include <qrcodegen/qrcodegen.h>
 
-// Font search paths (SD card then romfs)
 static const char *FONT_PATHS[] = {
     "/vol/external01/wiiu/discord_wiiu/font.ttf",
     "/vol/external01/wiiu/font.ttf",
     "romfs:/font.ttf",
     nullptr
 };
-
-// ---- Avatar PNG helpers (file-scope) ----------------------------------------
 
 static size_t avatar_dl_write(char *ptr, size_t size, size_t nmemb, void *ud) {
     auto *s = static_cast<std::string *>(ud);
@@ -48,7 +45,7 @@ static void png_read_mem_cb(png_structp p, png_bytep out, png_size_t n) {
 static const char *MEDIA_CACHE_DIR  = "/vol/external01/wiiu/discord_wiiu/media";
 static const int   MEDIA_MAX_W      = 200;
 static const int   MEDIA_MAX_H      = 90;
-static const int   MEDIA_MAX_BYTES  = 1024 * 1024;  // skip inline for attachments > 1 MB
+static const int   MEDIA_MAX_BYTES  = 1024 * 1024;
 
 static std::string infer_content_type(const std::string &filename) {
     size_t dot = filename.rfind('.');
@@ -82,8 +79,6 @@ static std::string format_bytes(int bytes) {
     return buf;
 }
 
-// Decode a PNG buffer to an RGBA SDL_Surface.
-// circle_mask=true applies a circular alpha mask (for avatars).
 static SDL_Surface *decode_png(const void *data, size_t size, bool circle_mask) {
     if (size < 8 || png_sig_cmp(static_cast<const png_byte *>(data), 0, 8) != 0)
         return nullptr;
@@ -110,7 +105,6 @@ static SDL_Surface *decode_png(const void *data, size_t size, bool circle_mask) 
     png_byte ct = png_get_color_type(png, info);
     png_byte bd = png_get_bit_depth(png, info);
 
-    // Normalise to 8-bit RGBA
     if (bd == 16)                             png_set_strip_16(png);
     if (ct == PNG_COLOR_TYPE_PALETTE)         png_set_palette_to_rgb(png);
     if (ct == PNG_COLOR_TYPE_GRAY && bd < 8)  png_set_expand_gray_1_2_4_to_8(png);
@@ -120,8 +114,6 @@ static SDL_Surface *decode_png(const void *data, size_t size, bool circle_mask) 
     if (!(ct & PNG_COLOR_MASK_ALPHA))         png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
     png_read_update_info(png, info);
 
-    // Wii U is big-endian PPC: SDL_PIXELFORMAT_RGBA32 == SDL_PIXELFORMAT_RGBA8888
-    // Byte layout in memory: R G B A — matches libpng RGBA output.
     SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32,
                                                        SDL_PIXELFORMAT_RGBA32);
     if (!surf) { png_destroy_read_struct(&png, &info, nullptr); return nullptr; }
@@ -158,8 +150,6 @@ static SDL_Surface *decode_png_rect(const void *data, size_t size) {
 }
 
 namespace UI {
-
-// ---- ctor/dtor ---------------------------------------------------------------
 
 App::App(std::shared_ptr<Discord::Client> client) : client_(client) {
     if (client_) wire_callbacks();
@@ -199,8 +189,6 @@ void App::save_token_to_disk(const std::string &token) {
 
 App::~App() { teardown(); }
 
-// ---- SDL setup ---------------------------------------------------------------
-
 bool App::setup_sdl() {
     window_ = SDL_CreateWindow(
         "Discord Wii U",
@@ -234,17 +222,15 @@ bool App::load_fonts(const char *path) {
 }
 
 void App::teardown() {
-    // Stop login worker if still running
+
     if (remote_auth_) {
         remote_auth_->stop();
         remote_auth_.reset();
     }
 
-    // Stop avatar worker first so it doesn't touch renderer during cleanup
     avatar_stop_.store(true);
     if (avatar_thread_.joinable()) avatar_thread_.join();
 
-    // Free any surfaces that completed but weren't drained yet
     {
         std::lock_guard<std::mutex> lock(avatar_mutex_);
         while (!avatar_done_.empty()) {
@@ -272,18 +258,14 @@ void App::teardown() {
     if (window_)   { SDL_DestroyWindow(window_);     window_   = nullptr; }
 }
 
-// ---- main run loop -----------------------------------------------------------
-
 void App::run() {
     if (!setup_sdl()) return;
 
-    // Start avatar worker only if we already have a Discord client
     if (client_) {
         avatar_stop_.store(false);
         avatar_thread_ = std::thread(&App::avatar_worker, this);
     }
 
-    // If no client provided, start Remote Auth login flow
     if (!client_) {
         state_ = AppState::LOGIN;
         remote_auth_ = std::make_unique<Discord::RemoteAuth>();
@@ -291,13 +273,12 @@ void App::run() {
         WHBLogPrint("App: starting Remote Auth login");
     }
 
-    // Try each font path
     bool fonts_ok = false;
     for (int i = 0; FONT_PATHS[i]; i++) {
         if (load_fonts(FONT_PATHS[i])) { fonts_ok = true; break; }
     }
     if (!fonts_ok) {
-        // Fallback: Wii U built-in shared system font (always present on the console)
+
         void *sys_font = nullptr;
         uint32_t sys_size = 0;
         if (OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &sys_font, &sys_size) &&
@@ -320,11 +301,9 @@ void App::run() {
         error_msg_ = "Missing font.ttf\nPlace font at:\n/vol/external01/wiiu/discord_wiiu/font.ttf";
     }
 
-    SDL_StopTextInput();  // ensure keyboard is hidden at startup
+    SDL_StopTextInput();
     last_frame_ = SDL_GetTicks();
 
-    // Connect to Discord only after the window is visible. Draw a loading frame
-    // first so the user never sees a black screen while the network blocks.
     if (client_ && fonts_ok) {
         render();
         if (!client_->init()) {
@@ -338,7 +317,6 @@ void App::run() {
         update();
         render();
 
-        // Frame rate cap (~60 fps)
         Uint32 now = SDL_GetTicks();
         int elapsed = (int)(now - last_frame_);
         if (elapsed < 16) SDL_Delay(16 - elapsed);
@@ -348,10 +326,6 @@ void App::run() {
     teardown();
 }
 
-// ---- update ------------------------------------------------------------------
-
-// Total MEM2 available to this app (set once at first call via OSGetMemBound).
-// Tells us "system memory" (~256MB) vs "game memory" (~1.5 GB).
 static uint32_t mem2_total_kb() {
     static uint32_t kb = 0;
     if (!kb) {
@@ -365,7 +339,7 @@ static uint32_t mem2_total_kb() {
 static void log_memory_stats() {
     struct mallinfo mi = mallinfo();
     uint32_t total_kb = mem2_total_kb();
-    // arena = pages committed to C heap from MEM2; free ≈ total − arena
+
     WHBLogPrintf("MEM: used=%uKB arena=%uKB | MEM2 total=%uKB free~%uKB",
                  (unsigned)mi.uordblks / 1024,
                  (unsigned)mi.arena    / 1024,
@@ -375,7 +349,7 @@ static void log_memory_stats() {
 }
 
 void App::update() {
-    // Handle Remote Auth login completion
+
     if (state_ == AppState::LOGIN && remote_auth_) {
         auto ra = remote_auth_->state();
         if (ra == Discord::RemoteAuthState::DONE) {
@@ -388,7 +362,6 @@ void App::update() {
             client_ = std::make_shared<Discord::Client>(tok);
             wire_callbacks();
 
-            // Start avatar worker now that we have a client
             avatar_stop_.store(false);
             avatar_thread_ = std::thread(&App::avatar_worker, this);
 
@@ -399,26 +372,22 @@ void App::update() {
                 state_ = AppState::LOADING;
             }
         }
-        // In login state: only handle SDL events (for quit), skip Discord polls
+
         handle_sdl_events();
         return;
     }
 
     if (client_) {
-        // Drain Discord events
+
         client_->poll();
 
-        // Apply background channel/message fetch results when ready
         client_->drain_channel_result();
         client_->drain_message_result();
     }
 
-    // Promote completed avatar/media downloads to GPU textures
     drain_avatar_results();
     drain_media_results();
 
-    // Periodic soft-refresh: re-fetch latest messages every 30s when at the
-    // bottom of a channel as a safety net for missed gateway events.
     if (state_ == AppState::CHAT && msg_scroll_ == 0 &&
         !client_->is_messages_loading()) {
         Uint32 now_t = SDL_GetTicks();
@@ -431,7 +400,6 @@ void App::update() {
         }
     }
 
-    // Log memory stats every 5 seconds
     {
         static Uint32 mem_log_timer = 0;
         Uint32 now = SDL_GetTicks();
@@ -444,24 +412,18 @@ void App::update() {
     handle_sdl_events();
     handle_vpad();
 
-    // Clean up expired typing indicators
     Uint32 now = SDL_GetTicks();
     for (auto it = typing_users_.begin(); it != typing_users_.end(); ) {
         if (now > it->second) it = typing_users_.erase(it);
         else ++it;
     }
 
-    // Cursor blink
     if (now - cursor_tick_ > 500) {
         input_cursor_blink_ = !input_cursor_blink_;
         cursor_tick_ = now;
     }
 }
 
-// ---- SDL event handling ------------------------------------------------------
-
-// Map SDL keycode + modifier to printable ASCII character.
-// Used as fallback when SDL_TEXTINPUT events are not generated (Wii U port).
 static char keycode_to_char(SDL_Keycode k, SDL_Keymod mod) {
     bool shift = (mod & KMOD_SHIFT) != 0;
     bool caps  = (mod & KMOD_CAPS)  != 0;
@@ -551,8 +513,6 @@ void App::handle_sdl_events() {
     }
 }
 
-// ---- VPAD (GamePad) input ----------------------------------------------------
-
 static VPADStatus vpad_prev;
 static bool vpad_first = true;
 
@@ -566,7 +526,7 @@ void App::handle_vpad() {
 
     if (vpad_first) { vpad_prev = vpad; vpad_first = false; return; }
 
-    uint32_t pressed = vpad.trigger;  // buttons just pressed this frame
+    uint32_t pressed = vpad.trigger;
 
     if (state_ == AppState::TYPING) {
         if (pressed & VPAD_BUTTON_B) {
@@ -577,8 +537,6 @@ void App::handle_vpad() {
             send_current_input();
         }
 
-        // GamePad touchscreen → virtual keyboard (detect press edge, not hold)
-        // Use VPADGetTPCalibratedPointEx so coordinates are in 1280×720 space
         VPADTouchData tp;
         VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &tp, &vpad.tpFiltered1);
         bool touching = tp.touched != 0 && tp.validity == VPAD_VALID;
@@ -594,7 +552,6 @@ void App::handle_vpad() {
 
     if (!client_) return;
 
-    // -- Navigation in GUILD_LIST / CHANNEL_LIST / CHAT --
     const auto &guilds   = client_->state().guilds;
     const auto &channels = client_->state().channels;
 
@@ -640,11 +597,9 @@ void App::handle_vpad() {
         kb_caps_ = false;
     }
 
-    // ZL / ZR fast scroll
     if (vpad.hold & VPAD_BUTTON_ZL) scroll_messages(1);
     if (vpad.hold & VPAD_BUTTON_ZR) scroll_messages(-1);
 
-    // Left/Right to switch panels
     if (pressed & VPAD_BUTTON_LEFT) {
         if (state_ == AppState::CHAT || state_ == AppState::CHANNEL_LIST)
             state_ = AppState::GUILD_LIST;
@@ -654,15 +609,12 @@ void App::handle_vpad() {
             state_ = AppState::CHANNEL_LIST;
     }
 
-    // MINUS opens DM list
     if (pressed & VPAD_BUTTON_MINUS) {
         open_dm_list();
     }
 
     vpad_prev = vpad;
 }
-
-// ---- navigation actions ------------------------------------------------------
 
 void App::select_guild(int index) {
     const auto &guilds = client_->state().guilds;
@@ -671,7 +623,7 @@ void App::select_guild(int index) {
     state_ = AppState::CHANNEL_LIST;
     channel_sel_ = 0;
     msg_scroll_ = 0;
-    // start_channel_load sets selected_guild_id and clears channels internally
+
     client_->start_channel_load(guilds[index].id);
 }
 
@@ -679,7 +631,6 @@ void App::select_channel(int index) {
     const auto &channels = client_->state().channels;
     if (index < 0 || index >= (int)channels.size()) return;
 
-    // Free attachment image textures from the previous channel to reclaim GPU memory.
     for (auto &[id, tex] : media_cache_) { if (tex) SDL_DestroyTexture(tex); }
     media_cache_.clear();
 
@@ -717,10 +668,8 @@ void App::send_current_input() {
     new_msg_count_ = 0;
 }
 
-// ---- avatar loading ----------------------------------------------------------
-
 void App::request_avatar(const std::string &user_id, const std::string &hash) {
-    avatar_cache_[user_id] = nullptr;  // mark in-progress so we don't re-queue
+    avatar_cache_[user_id] = nullptr;
     std::lock_guard<std::mutex> lock(avatar_mutex_);
     avatar_queue_.push({user_id, hash});
 }
@@ -742,7 +691,7 @@ void App::drain_avatar_results() {
                 avatar_cache_[user_id] = tex;
             }
         }
-        // nullptr surface = download/decode failed; cache entry stays nullptr
+
     }
 }
 
@@ -750,7 +699,7 @@ static const char *AVATAR_CACHE_DIR =
     "/vol/external01/wiiu/discord_wiiu/avatars";
 
 void App::avatar_worker() {
-    // Ensure cache directory exists (harmless if already present)
+
     mkdir(AVATAR_CACHE_DIR, 0755);
 
     CURL *curl = curl_easy_init();
@@ -767,7 +716,7 @@ void App::avatar_worker() {
         }
 
         if (job.first.empty()) {
-            // No avatar job — try to drain one media job before sleeping.
+
             std::pair<std::string, std::string> mjob;
             {
                 std::lock_guard<std::mutex> lock(avatar_mutex_);
@@ -819,8 +768,6 @@ void App::avatar_worker() {
             continue;
         }
 
-        // job.second is either an avatar hash or a full URL (for default avatars).
-        // Full URLs are distinguished by starting with "https://".
         bool is_full_url = (job.second.size() >= 8 &&
                             job.second.compare(0, 8, "https://") == 0);
 
@@ -829,12 +776,11 @@ void App::avatar_worker() {
             snprintf(cache_path, sizeof(cache_path), "%s/%s_default.png",
                      AVATAR_CACHE_DIR, job.first.c_str());
         } else {
-            // Hash-based: stale files replaced automatically when hash changes.
+
             snprintf(cache_path, sizeof(cache_path), "%s/%s_%s.png",
                      AVATAR_CACHE_DIR, job.first.c_str(), job.second.c_str());
         }
 
-        // Try SD card first
         std::string raw;
         FILE *f = fopen(cache_path, "rb");
         if (f) {
@@ -848,7 +794,6 @@ void App::avatar_worker() {
             fclose(f);
         }
 
-        // Download from CDN if not cached
         if (raw.empty()) {
             std::string url = is_full_url
                 ? job.second
@@ -868,7 +813,6 @@ void App::avatar_worker() {
                 curl_easy_perform(curl);
             }
 
-            // Persist to SD card for next launch
             if (!raw.empty()) {
                 FILE *wf = fopen(cache_path, "wb");
                 if (wf) {
@@ -885,8 +829,6 @@ void App::avatar_worker() {
             avatar_done_.push({job.first, surf});
         }
 
-        // After servicing an avatar job, immediately check for a media job so
-        // avatar downloads don't starve attachment image downloads.
         std::pair<std::string, std::string> mjob;
         {
             std::lock_guard<std::mutex> lock(avatar_mutex_);
@@ -939,7 +881,7 @@ void App::avatar_worker() {
 }
 
 void App::request_media(const Discord::Attachment &att) {
-    media_cache_[att.id] = nullptr;  // mark in-progress
+    media_cache_[att.id] = nullptr;
     std::lock_guard<std::mutex> lock(avatar_mutex_);
     media_queue_.push({att.id, att.url});
 }
@@ -963,8 +905,6 @@ void App::drain_media_results() {
     }
 }
 
-// ---- render ------------------------------------------------------------------
-
 void App::render() {
     SDL_SetRenderDrawColor(renderer_, COL_BG_MAIN.r, COL_BG_MAIN.g, COL_BG_MAIN.b, 255);
     SDL_RenderClear(renderer_);
@@ -977,7 +917,7 @@ void App::render() {
             render_loading();
             break;
         case AppState::ERROR:
-            render_loading();  // reuses loading screen with error_msg_
+            render_loading();
             break;
         default:
             render_guild_list();
@@ -992,12 +932,9 @@ void App::render() {
     SDL_RenderPresent(renderer_);
 }
 
-// ---- Login / Remote Auth QR screen ------------------------------------------
-
 void App::render_login() {
     draw_.fill_rect(0, 0, L_W, L_H, COL_BG_DARK);
 
-    // Title bar
     draw_.fill_rect(0, 0, L_W, HEADER_H, COL_BG_MED);
     {
         const char *title = "Login with Discord";
@@ -1030,10 +967,8 @@ void App::render_login() {
         return;
     }
 
-    // WAITING_SCAN or WAITING_CONFIRM
     std::string fp = remote_auth_->fingerprint();
 
-    // Generate (or regenerate) QR code when fingerprint changes
     if (!fp.empty() && fp != qr_fingerprint_) {
         std::string url = "https://discord.com/ra/" + fp;
         qr_ok_ = qrcodegen_encodeText(url.c_str(), qr_tmp_, qr_buf_,
@@ -1043,23 +978,20 @@ void App::render_login() {
         qr_fingerprint_ = fp;
     }
 
-    // QR code rendering — cell size chosen so the code fits in ~140px
     if (qr_ok_) {
         int size     = qrcodegen_getSize(qr_buf_);
-        int border   = 4;              // quiet-zone modules
+        int border   = 4;
         int total    = size + border * 2;
-        int cell     = 140 / total;    // pixels per module
+        int cell     = 140 / total;
         if (cell < 2) cell = 2;
         int qr_px    = total * cell;
         int qr_x     = L_W / 2 - qr_px / 2;
         int qr_y     = HEADER_H + 10;
 
-        // White background (quiet zone)
         SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 255);
         SDL_Rect bg = { qr_x, qr_y, qr_px, qr_px };
         SDL_RenderFillRect(renderer_, &bg);
 
-        // Dark modules
         SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
         for (int my = 0; my < size; my++) {
             for (int mx = 0; mx < size; mx++) {
@@ -1094,12 +1026,11 @@ void App::render_login() {
             text_y += draw_.text_height(draw_.font_sm) + 4;
         }
 
-        // Show truncated URL for manual entry
         std::string url_hint = "discord.com/ra/" + fp.substr(0, 16) + "...";
         int uw = draw_.text_width(url_hint, draw_.font_sm);
         draw_.draw_text((L_W - uw) / 2, text_y, url_hint, COL_TEXT_MUTED, draw_.font_sm);
     } else {
-        // QR generation failed (shouldn't happen for our short URL)
+
         const char *msg = "Waiting for login URL...";
         int tw = draw_.text_width(msg, draw_.font_md);
         draw_.draw_text((L_W - tw) / 2, L_H / 2 - 8, msg, COL_TEXT_MUTED, draw_.font_md);
@@ -1108,13 +1039,11 @@ void App::render_login() {
     draw_.fill_rect(0, L_H - 4, L_W, 4, COL_ACCENT);
 }
 
-// ---- Loading / error screen --------------------------------------------------
-
 void App::render_loading() {
     draw_.fill_rect(0, 0, L_W, L_H, COL_BG_DARK);
 
     std::string msg = error_msg_.empty() ? "Connecting to Discord..." : error_msg_;
-    // Split on \n
+
     int y = L_H / 2 - 15;
     std::istringstream ss(msg);
     std::string line;
@@ -1126,11 +1055,8 @@ void App::render_loading() {
         y += draw_.text_height(draw_.font_lg) + 4;
     }
 
-    // Blurple accent bar at bottom
     draw_.fill_rect(0, L_H - 4, L_W, 4, COL_ACCENT);
 }
-
-// ---- Guild sidebar -----------------------------------------------------------
 
 SDL_Color App::username_color(const std::string &user_id) {
     static const SDL_Color PALETTE[] = {
@@ -1148,14 +1074,13 @@ void App::draw_guild_icon(int x, int y, const Discord::Guild &g, bool selected) 
     int cx = x + r, cy = y + r;
 
     if (selected) {
-        // Blurple pill indicator on left
+
         draw_.fill_rounded_rect(0, cy - 10, 2, 20, 1, COL_ACCENT);
         draw_.fill_circle(cx, cy, r, COL_ACCENT);
     } else {
         draw_.fill_circle(cx, cy, r, COL_BG_MED);
     }
 
-    // First letter of server name
     if (!g.name.empty()) {
         std::string letter(1, g.name[0]);
         int tw = draw_.text_width(letter, draw_.font_md);
@@ -1167,22 +1092,19 @@ void App::draw_guild_icon(int x, int y, const Discord::Guild &g, bool selected) 
 void App::render_guild_list() {
     draw_.fill_rect(0, 0, GUILD_BAR_W, L_H, COL_BG_DARK);
 
-    // Discord home icon
     draw_.fill_rounded_rect(6, 6, 24, 24, 4, COL_ACCENT);
     int lw = draw_.text_width("D", draw_.font_lg);
     int lh = draw_.text_height(draw_.font_lg);
     draw_.draw_text(18 - lw/2, 18 - lh/2, "D", COL_WHITE, draw_.font_lg);
 
-    // Separator
     draw_.fill_rect(8, 34, 20, 1, COL_BG_MED);
 
     const auto &guilds = client_->state().guilds;
-    static const int GU_ITEM_H   = 28;   // 24px icon + 4px gap
+    static const int GU_ITEM_H   = 28;
     static const int GU_LIST_Y   = 39;
     static const int GU_LIST_BOT = L_H - 5;
     int visible = (GU_LIST_BOT - GU_LIST_Y) / GU_ITEM_H;
 
-    // Keep selected guild icon visible (same pattern as channel list)
     int start_i = 0;
     if (guild_sel_ >= visible)
         start_i = guild_sel_ - visible + 1;
@@ -1196,8 +1118,6 @@ void App::render_guild_list() {
         y += GU_ITEM_H;
     }
 }
-
-// ---- Channel list ------------------------------------------------------------
 
 void App::draw_channel_item(int x, int y, int w, const Discord::Channel &c, bool selected) {
     if (selected)
@@ -1214,7 +1134,6 @@ void App::render_channel_list() {
     int x = GUILD_BAR_W;
     draw_.fill_rect(x, 0, CHANNEL_BAR_W, L_H, COL_BG_MED);
 
-    // Server name header
     std::string guild_name = "Direct Messages";
     const auto &guilds = client_->state().guilds;
     for (auto &g : guilds) {
@@ -1223,12 +1142,12 @@ void App::render_channel_list() {
             break;
         }
     }
-    // Trim to fit
+
     while (draw_.text_width(guild_name, draw_.font_bold) > CHANNEL_BAR_W - 12 && guild_name.size() > 4)
         guild_name.resize(guild_name.size() - 1);
 
     draw_.fill_rect(x, 0, CHANNEL_BAR_W, HEADER_H, COL_BG_MED);
-    // subtle separator
+
     draw_.fill_rect(x, HEADER_H - 1, CHANNEL_BAR_W, 1, COL_BG_DARK);
     draw_.draw_text(x + 6, 7, guild_name, COL_TEXT, draw_.font_bold);
 
@@ -1238,7 +1157,6 @@ void App::render_channel_list() {
     static const int CH_LIST_BOT = L_H - 4;
     int visible = (CH_LIST_BOT - CH_LIST_Y) / CH_ITEM_H;
 
-    // Scroll window so selected item is always visible
     int start_i = 0;
     if (channel_sel_ >= visible)
         start_i = channel_sel_ - visible + 1;
@@ -1256,8 +1174,6 @@ void App::render_channel_list() {
     }
 
 }
-
-// ---- Header bar --------------------------------------------------------------
 
 void App::render_header() {
     int x = CHAT_X;
@@ -1279,7 +1195,7 @@ void App::render_header() {
 
     draw_.draw_text(x + 8, 5, ch_name, COL_TEXT, draw_.font_bold);
     if (!ch_topic.empty()) {
-        // Truncate topic
+
         std::string t = ch_topic;
         while (draw_.text_width(t, draw_.font_sm) > CHAT_W - 100 && t.size() > 4)
             t.resize(t.size() - 1);
@@ -1288,19 +1204,16 @@ void App::render_header() {
                         6, t, COL_TEXT_MUTED, draw_.font_sm);
     }
 
-    // Controls hint
     std::string hint = "Y:Type  B:Back  ZL/ZR:Scroll  -:DMs";
     int hw = draw_.text_width(hint, draw_.font_sm);
     draw_.draw_text(x + CHAT_W - hw - 4, 8, hint, COL_TEXT_MUTED, draw_.font_sm);
 }
 
-// ---- Chat messages -----------------------------------------------------------
-
 void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
     int avail_w = CHAT_W - MSG_PADDING * 2 - MSG_INDENT;
 
     if (!group) {
-        // Avatar — use real image if downloaded, otherwise fall back to letter circle
+
         auto av_it = avatar_cache_.find(msg.author.id);
         if (av_it != avatar_cache_.end() && av_it->second) {
             SDL_Rect dst = { x + MSG_PADDING, y, MSG_AVATAR_W, MSG_AVATAR_H };
@@ -1317,18 +1230,15 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
             draw_.draw_text(x + MSG_PADDING + MSG_AVATAR_W/2 - iw/2,
                             y + MSG_AVATAR_H/2 - ih/2, initial, COL_WHITE, draw_.font_sm);
 
-            // Queue download if not already requested and hash is known
             if (av_it == avatar_cache_.end() && !msg.author.avatar.empty())
                 request_avatar(msg.author.id, msg.author.avatar);
         }
 
-        // Display name (global_name preferred over @username)
         const std::string &display_name = msg.author.global_name.empty()
                                           ? msg.author.username : msg.author.global_name;
         draw_.draw_text(x + MSG_PADDING + MSG_INDENT, y,
                         display_name, username_color(msg.author.id), draw_.font_bold);
 
-        // Timestamp
         std::string ts = msg.timestamp;
         if (ts.size() >= 16) ts = ts.substr(11, 5);
         int uw = draw_.text_width(display_name, draw_.font_bold);
@@ -1337,7 +1247,6 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
         y += draw_.text_height(draw_.font_bold) + 2;
     }
 
-    // Message content
     if (!msg.content.empty()) {
         auto lines = draw_.wrap_text(msg.content, avail_w, draw_.font_md);
         for (auto &line : lines) {
@@ -1347,7 +1256,6 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
         }
     }
 
-    // Attachments
     for (const auto &att : msg.attachments) {
         std::string ctype = att.content_type;
         if (ctype.empty()) ctype = infer_content_type(att.filename);
@@ -1362,7 +1270,7 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
             }
 
             if (it->second) {
-                // Render inline, scaled to fit MEDIA_MAX_W x MEDIA_MAX_H
+
                 int tw, th;
                 SDL_QueryTexture(it->second, nullptr, nullptr, &tw, &th);
                 int dw = tw, dh = th;
@@ -1373,10 +1281,9 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
                 y += dh + 6;
                 continue;
             }
-            // nullptr = still loading — show placeholder text below
+
         }
 
-        // Non-PNG images and all other attachment types: type-labelled badge.
         bool is_image = ctype.rfind("image/", 0) == 0;
         bool is_video = ctype.rfind("video/", 0) == 0;
         bool is_audio = ctype.rfind("audio/", 0) == 0;
@@ -1386,7 +1293,7 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
         if (is_png && att.size > MEDIA_MAX_BYTES) {
             badge_prefix = "PNG";     badge_col = { 88, 101, 242, 255 };
         } else if (is_image) {
-            // Uppercase the sub-type (jpeg → JPEG, gif → GIF, …)
+
             std::string sub = ctype.size() > 6 ? ctype.substr(6) : "IMG";
             for (char &c : sub) c = (char)toupper((unsigned char)c);
             badge_prefix = sub;       badge_col = { 88, 101, 242, 255 };
@@ -1417,13 +1324,13 @@ void App::draw_message(int x, int &y, const Discord::Message &msg, bool group) {
         y += draw_.text_height(draw_.font_sm) + 1;
     }
 
-    if (!group) y += 2;  // extra spacing between message groups
+    if (!group) y += 2;
 }
 
 void App::render_chat() {
     int x = CHAT_X;
     int chat_y = CHAT_BODY_Y;
-    int chat_h = CHAT_BODY_H - 4;  // 4px breathing room above the input bar
+    int chat_h = CHAT_BODY_H - 4;
 
     draw_.fill_rect(x, chat_y, CHAT_W, chat_h, COL_BG_MAIN);
 
@@ -1443,26 +1350,17 @@ void App::render_chat() {
         return;
     }
 
-    // Determine which messages to render (bottom up, with scrolling)
-    // We'll do a first pass to compute heights, then render
-    // For simplicity: render from bottom, stop when we run out of space
-    // msg_scroll_ = 0 means we see the newest messages at the bottom
-
     int total = (int)msgs.size();
-    // Start index into msgs (0 = oldest, total-1 = newest)
-    int end_idx = total - 1 - msg_scroll_;  // newest visible msg
+
+    int end_idx = total - 1 - msg_scroll_;
     end_idx = std::clamp(end_idx, 0, total - 1);
 
-    // We'll render bottom-up and crop at the top
-    // Use a temporary render to measure, then blit
     struct LineInfo { int start_msg; int line_y; };
 
-    // Simple approach: render from top for the visible window
-    // Determine start: walk backwards accumulating height until chat_h
     struct MsgHeight {
         int idx;
         int h;
-        bool group;  // grouped with previous author
+        bool group;
     };
     std::vector<MsgHeight> visible;
     int total_h = 0;
@@ -1494,42 +1392,34 @@ void App::render_chat() {
                     if (dh > MEDIA_MAX_H) dh = MEDIA_MAX_H;
                     h += dh + 6;
                 } else {
-                    h += 15;  // placeholder badge height
+                    h += 15;
                 }
             } else {
-                h += 15;  // type badge height
+                h += 15;
             }
         }
         if (msg.edited) h += draw_.text_height(draw_.font_sm) + 1;
 
         total_h += h;
         visible.push_back({ i, h, group });
-        if (total_h > chat_h + 100) break;  // enough
+        if (total_h > chat_h + 100) break;
     }
 
-    // Render in chronological order (reverse the visible list)
     std::reverse(visible.begin(), visible.end());
 
-    // Anchor the newest message at the bottom. When total_h <= chat_h the
-    // content is short and we push it down. When total_h > chat_h we start
-    // above the clip rect so the excess scrolls off the top — the clip rect
-    // hides everything above chat_y. Previously y_offset was always >= 0 which
-    // caused the newest messages to be cut off at the bottom.
     int y = chat_y + (chat_h - total_h);
 
-    // Set clip to chat area
     SDL_Rect clip = { x, chat_y, CHAT_W, chat_h };
     SDL_RenderSetClipRect(renderer_, &clip);
 
     for (auto &mh : visible) {
         if (y >= chat_y + chat_h) break;
         draw_message(x, y, msgs[mh.idx], mh.group);
-        SDL_RenderSetClipRect(renderer_, &clip);  // draw_message may clear clip for badge rendering
+        SDL_RenderSetClipRect(renderer_, &clip);
     }
 
     SDL_RenderSetClipRect(renderer_, nullptr);
 
-    // Scroll indicator — green when new messages arrived, blurple when just scrolled
     if (msg_scroll_ > 0) {
         std::string scroll_msg;
         SDL_Color pill_col;
@@ -1548,12 +1438,11 @@ void App::render_chat() {
                         scroll_msg, COL_WHITE, draw_.font_sm);
     }
 
-    // Typing indicator
     if (!typing_users_.empty()) {
         std::string typing_str;
         int count = 0;
         for (auto &[uid, _] : typing_users_) {
-            // We don't have username lookup by id easily, use uid truncated
+
             if (count > 0) typing_str += ", ";
             typing_str += uid.substr(0, 6) + "...";
             if (++count >= 3) { typing_str += " and others"; break; }
@@ -1564,26 +1453,20 @@ void App::render_chat() {
     }
 }
 
-// ---- Virtual keyboard --------------------------------------------------------
-// Three layers, each with 3 character rows and a shared special row.
-// Layer 0 = letters (QWERTY), Layer 1 = numbers + punctuation, Layer 2 = symbols.
-// All 32 printable ASCII non-alphanumeric chars are covered across layers 1-2,
-// plus a selection of common Unicode extras on layer 2.
-
 static const char * const KB_DATA[3][3][10] = {
-    // Layer 0: QWERTY letters
+
     {
         { "q","w","e","r","t","y","u","i","o","p" },
         { "a","s","d","f","g","h","j","k","l", nullptr },
         { "z","x","c","v","b","n","m", nullptr, nullptr, nullptr },
     },
-    // Layer 1: numbers + common punctuation
+
     {
         { "1","2","3","4","5","6","7","8","9","0" },
         { "!","@","#","$","%","^","&","*","(",")" },
         { "-","_","=","+",".","," ,"?","'","\"","/" },
     },
-    // Layer 2: remaining ASCII symbols + useful Unicode extras
+
     {
         { ":",";","~","`","|","\\","<",">","[","]" },
         { "{","}","€","£","¥","©","®","™","→","✓" },
@@ -1599,11 +1482,10 @@ static const int KB_KEY_W   = 44;
 static const int KB_KEY_H   = 25;
 static const int KB_KEY_GAP = 2;
 static const int KB_ROW_H   = KB_KEY_H + KB_KEY_GAP;
-static const int KB_SP_W    = 50;    // special-key width (CAPS/ABC, 123/SYM, DEL, SEND)
+static const int KB_SP_W    = 50;
 static const int KB_TOTAL_H = 4 * KB_ROW_H + 6;
 static const int KB_TOP_Y   = L_H - INPUT_H - KB_TOTAL_H;
 
-// Return the display/input string for a key, uppercasing layer-0 letters when caps is on.
 static std::string kb_key_str(const char *raw, bool caps, int layer) {
     if (!raw) return {};
     if (layer == 0 && caps && raw[0] >= 'a' && raw[0] <= 'z' && raw[1] == '\0')
@@ -1614,7 +1496,6 @@ static std::string kb_key_str(const char *raw, bool caps, int layer) {
 void App::render_keyboard() {
     draw_.fill_rect(CHAT_X, KB_TOP_Y, CHAT_W, KB_TOTAL_H, { 28, 29, 33, 255 });
 
-    // Character rows
     for (int r = 0; r < 3; r++) {
         int n       = KB_ROW_LENS[kb_layer_][r];
         int total_w = n * KB_KEY_W + (n - 1) * KB_KEY_GAP;
@@ -1631,13 +1512,10 @@ void App::render_keyboard() {
         }
     }
 
-    // Special row: [CAPS/ABC] [123/SYM] [___SPACE___] [DEL] [SEND]
-    // space_w derived so the row fills CHAT_W with 4px side padding each side
     int ky      = KB_TOP_Y + 4 + 3 * KB_ROW_H;
     int space_w = CHAT_W - 4 * KB_SP_W - 4 * KB_KEY_GAP - 8;
     int kx      = CHAT_X + 4;
 
-    // CAPS (layer 0) or ABC (layers 1/2)
     {
         const char *lbl = (kb_layer_ == 0) ? "CAPS" : "ABC";
         SDL_Color   bg  = (kb_layer_ == 0 && kb_caps_) ? COL_ACCENT : SDL_Color{ 70, 72, 80, 255 };
@@ -1647,7 +1525,6 @@ void App::render_keyboard() {
     }
     kx += KB_SP_W + KB_KEY_GAP;
 
-    // 123 (layer 0→1) or SYM (layer 1→2) or 123 (layer 2→1)
     {
         const char *lbl = (kb_layer_ == 1) ? "SYM" : "123";
         draw_.fill_rounded_rect(kx, ky, KB_SP_W, KB_KEY_H, 3, { 70, 72, 80, 255 });
@@ -1656,26 +1533,23 @@ void App::render_keyboard() {
     }
     kx += KB_SP_W + KB_KEY_GAP;
 
-    // Space bar
     draw_.fill_rounded_rect(kx, ky, space_w, KB_KEY_H, 3, { 55, 57, 63, 255 });
     { int tw = draw_.text_width("SPACE", draw_.font_sm), th = draw_.text_height(draw_.font_sm);
       draw_.draw_text(kx + (space_w - tw)/2, ky + (KB_KEY_H - th)/2, "SPACE", COL_TEXT_MUTED, draw_.font_sm); }
     kx += space_w + KB_KEY_GAP;
 
-    // DEL
     draw_.fill_rounded_rect(kx, ky, KB_SP_W, KB_KEY_H, 3, { 80, 40, 40, 255 });
     { int tw = draw_.text_width("DEL", draw_.font_sm), th = draw_.text_height(draw_.font_sm);
       draw_.draw_text(kx + (KB_SP_W - tw)/2, ky + (KB_KEY_H - th)/2, "DEL", COL_TEXT, draw_.font_sm); }
     kx += KB_SP_W + KB_KEY_GAP;
 
-    // SEND
     draw_.fill_rounded_rect(kx, ky, KB_SP_W, KB_KEY_H, 3, COL_ACCENT);
     { int tw = draw_.text_width("SEND", draw_.font_sm), th = draw_.text_height(draw_.font_sm);
       draw_.draw_text(kx + (KB_SP_W - tw)/2, ky + (KB_KEY_H - th)/2, "SEND", COL_WHITE, draw_.font_sm); }
 }
 
 void App::handle_keyboard_touch(int tx, int ty) {
-    // Character rows
+
     for (int r = 0; r < 3; r++) {
         int n       = KB_ROW_LENS[kb_layer_][r];
         int total_w = n * KB_KEY_W + (n - 1) * KB_KEY_GAP;
@@ -1692,13 +1566,11 @@ void App::handle_keyboard_touch(int tx, int ty) {
         return;
     }
 
-    // Special row
     int ky      = KB_TOP_Y + 4 + 3 * KB_ROW_H;
     if (ty < ky || ty >= ky + KB_KEY_H) return;
     int space_w = CHAT_W - 4 * KB_SP_W - 4 * KB_KEY_GAP - 8;
     int kx      = CHAT_X + 4;
 
-    // CAPS / ABC
     if (tx >= kx && tx < kx + KB_SP_W) {
         if (kb_layer_ == 0) kb_caps_ = !kb_caps_;
         else kb_layer_ = 0;
@@ -1706,7 +1578,6 @@ void App::handle_keyboard_touch(int tx, int ty) {
     }
     kx += KB_SP_W + KB_KEY_GAP;
 
-    // 123 / SYM / 123
     if (tx >= kx && tx < kx + KB_SP_W) {
         if      (kb_layer_ == 0) kb_layer_ = 1;
         else if (kb_layer_ == 1) kb_layer_ = 2;
@@ -1715,11 +1586,9 @@ void App::handle_keyboard_touch(int tx, int ty) {
     }
     kx += KB_SP_W + KB_KEY_GAP;
 
-    // Space
     if (tx >= kx && tx < kx + space_w) { input_text_ += ' '; return; }
     kx += space_w + KB_KEY_GAP;
 
-    // DEL — UTF-8 aware: back off one full codepoint
     if (tx >= kx && tx < kx + KB_SP_W) {
         if (!input_text_.empty()) {
             size_t len = input_text_.size();
@@ -1731,11 +1600,8 @@ void App::handle_keyboard_touch(int tx, int ty) {
     }
     kx += KB_SP_W + KB_KEY_GAP;
 
-    // SEND
     if (tx >= kx && tx < kx + KB_SP_W) { send_current_input(); }
 }
-
-// ---- Input box ---------------------------------------------------------------
 
 void App::render_input_box() {
     int x = CHAT_X;
@@ -1750,14 +1616,14 @@ void App::render_input_box() {
         if (state_ == AppState::TYPING) {
             std::string display = input_text_;
             if (input_cursor_blink_) display += "|";
-            // Clip to box
+
             SDL_Rect clip = { bx + 4, by, bw - 8, bh };
             SDL_RenderSetClipRect(renderer_, &clip);
             draw_.draw_text(bx + 8, by + (bh - draw_.text_height(draw_.font_md)) / 2,
                             display, COL_TEXT, draw_.font_md);
             SDL_RenderSetClipRect(renderer_, nullptr);
         } else {
-            // Placeholder
+
             const auto &channels = client_->state().channels;
             const std::string &sel = client_->state().selected_channel_id;
             std::string placeholder = "Press Y or Enter to type a message...";
@@ -1770,6 +1636,4 @@ void App::render_input_box() {
     }
 }
 
-// ---- Status bar --------------------------------------------------------------
-
-} // namespace UI
+}

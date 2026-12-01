@@ -17,7 +17,6 @@ static const char *RA_REST_URL = "https://discord.com/api/v10/users/@me/remote-a
 
 namespace Discord {
 
-// base64url encode, no padding, '-' and '_' substitution
 static std::string b64url_encode(const unsigned char *data, size_t len) {
     size_t out_len = 0;
     unsigned char buf[512];
@@ -31,8 +30,6 @@ static std::string b64url_encode(const unsigned char *data, size_t len) {
     return s;
 }
 
-// Pull a JSON string-value field: finds "key":"value", returns value.
-// Handles simple \n \r \t \\ \" escapes.
 static std::string json_str(const char *json, const char *key) {
     std::string pattern = std::string("\"") + key + "\":\"";
     const char *p = strstr(json, pattern.c_str());
@@ -47,7 +44,6 @@ static std::string json_str(const char *json, const char *key) {
     return val;
 }
 
-// Pull a JSON integer field: finds "key":<integer>
 static long json_int(const char *json, const char *key) {
     std::string pattern = std::string("\"") + key + "\":";
     const char *p = strstr(json, pattern.c_str());
@@ -56,8 +52,6 @@ static long json_int(const char *json, const char *key) {
     while (*p == ' ') ++p;
     return strtol(p, nullptr, 10);
 }
-
-// ---- ctor/dtor ---------------------------------------------------------------
 
 RemoteAuth::RemoteAuth() {
     mbedtls_pk_init(&pk_);
@@ -72,8 +66,6 @@ RemoteAuth::~RemoteAuth() {
     mbedtls_ctr_drbg_free(&ctr_drbg_);
 }
 
-// ---- public accessors --------------------------------------------------------
-
 std::string RemoteAuth::fingerprint() const {
     std::lock_guard<std::mutex> lk(mutex_); return fingerprint_;
 }
@@ -86,8 +78,6 @@ std::string RemoteAuth::error_msg() const {
 std::string RemoteAuth::user_tag() const {
     std::lock_guard<std::mutex> lk(mutex_); return user_tag_;
 }
-
-// ---- lifecycle ---------------------------------------------------------------
 
 void RemoteAuth::start() {
     stop_.store(false);
@@ -105,8 +95,6 @@ void RemoteAuth::stop() {
         curl_ws_ = nullptr;
     }
 }
-
-// ---- WebSocket helpers -------------------------------------------------------
 
 bool RemoteAuth::ws_send(const std::string &json) {
     if (!curl_ws_) return false;
@@ -140,7 +128,7 @@ bool RemoteAuth::ws_recv(std::string &out, int timeout_ms) {
         if (meta->flags & CURLWS_PING) {
             size_t s = 0;
             curl_ws_send(curl_ws_, buf, recv_len, &s, 0, CURLWS_PONG);
-            // Reset deadline — still waiting for a real message
+
             deadline = std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(timeout_ms);
             continue;
@@ -151,7 +139,7 @@ bool RemoteAuth::ws_recv(std::string &out, int timeout_ms) {
             out = std::move(accum);
             return true;
         }
-        // Got a fragment — extend deadline so mid-message we don't time out
+
         deadline = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds(timeout_ms);
     }
@@ -164,7 +152,6 @@ bool RemoteAuth::do_connect() {
     curl_ws_ = curl_easy_init();
     if (!curl_ws_) return false;
 
-    // Discord's Remote Auth gateway requires browser-like headers to accept the upgrade
     struct curl_slist *hdrs = nullptr;
     hdrs = curl_slist_append(hdrs, "Origin: https://discord.com");
     hdrs = curl_slist_append(hdrs,
@@ -197,18 +184,16 @@ bool RemoteAuth::do_connect() {
     return true;
 }
 
-// ---- Crypto helpers ---------------------------------------------------------
-
 void RemoteAuth::gen_keypair() {
     mbedtls_ctr_drbg_seed(&ctr_drbg_, mbedtls_entropy_func, &entropy_,
                            reinterpret_cast<const unsigned char *>("discord_ra"), 10);
     mbedtls_pk_setup(&pk_, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
-    // Set OAEP-SHA256 padding before and after keygen to be explicit
+
     mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk_),
                             MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
     mbedtls_rsa_gen_key(mbedtls_pk_rsa(pk_),
                         mbedtls_ctr_drbg_random, &ctr_drbg_, 2048, 65537);
-    // Re-apply after keygen in case the key init reset padding
+
     mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk_),
                             MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
 }
@@ -217,7 +202,7 @@ std::string RemoteAuth::export_pubkey_b64() {
     unsigned char der[600];
     int len = mbedtls_pk_write_pubkey_der(&pk_, der, sizeof(der));
     if (len <= 0) return {};
-    // mbedtls_pk_write_pubkey_der writes to the END of the buffer
+
     const unsigned char *start = der + sizeof(der) - (size_t)len;
 
     size_t b64_len = 0;
@@ -248,11 +233,9 @@ bool RemoteAuth::decrypt_b64(const std::string &b64_enc, std::string &out) {
 std::string RemoteAuth::sha256_b64url(const std::string &data) {
     unsigned char hash[32];
     mbedtls_sha256(reinterpret_cast<const unsigned char *>(data.data()),
-                   data.size(), hash, 0 /* is224=false */);
+                   data.size(), hash, 0 );
     return b64url_encode(hash, 32);
 }
-
-// ---- REST ticket exchange ---------------------------------------------------
 
 static size_t rest_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     auto *s = static_cast<std::string *>(ud);
@@ -290,8 +273,6 @@ std::string RemoteAuth::exchange_ticket(const std::string &ticket) {
     return response;
 }
 
-// ---- Main run loop -----------------------------------------------------------
-
 void RemoteAuth::run() {
     auto fail = [this](const char *msg) {
         WHBLogPrintf("RemoteAuth FAIL: %s", msg);
@@ -300,21 +281,17 @@ void RemoteAuth::run() {
         state_.store(RemoteAuthState::FAILED);
     };
 
-    // --- Step 1: Connect ---
     if (!do_connect()) { fail("WebSocket connection failed"); return; }
 
-    // --- Step 2: Generate RSA-2048 key pair (may take ~5s on Wii U PPC) ---
     WHBLogPrint("RemoteAuth: generating RSA-2048 key...");
     gen_keypair();
     std::string pubkey_b64 = export_pubkey_b64();
     if (pubkey_b64.empty()) { fail("Key generation failed"); return; }
     WHBLogPrint("RemoteAuth: key ready");
 
-    // Heartbeat state (will be updated from HELLO)
     std::chrono::milliseconds hb_interval{41250};
     auto next_hb = std::chrono::steady_clock::now() + hb_interval;
 
-    // --- Step 3: Receive HELLO ---
     {
         std::string msg;
         if (!ws_recv(msg, 20000)) { fail("No HELLO from server"); return; }
@@ -324,12 +301,10 @@ void RemoteAuth::run() {
         WHBLogPrintf("RemoteAuth: HELLO hb=%ldms", (long)hb_interval.count());
     }
 
-    // --- Step 4: Send INIT ---
     if (!ws_send("{\"op\":\"init\",\"encoded_public_key\":\"" + pubkey_b64 + "\"}")) {
         fail("Failed to send init"); return;
     }
 
-    // --- Step 5: Receive nonce_proof ---
     {
         std::string msg;
         if (!ws_recv(msg, 15000)) { fail("No nonce_proof from server"); return; }
@@ -347,7 +322,6 @@ void RemoteAuth::run() {
         WHBLogPrint("RemoteAuth: nonce proof sent");
     }
 
-    // --- Step 6: Receive pending_remote_init (fingerprint) ---
     {
         std::string msg;
         if (!ws_recv(msg, 15000)) { fail("No pending_remote_init"); return; }
@@ -363,9 +337,8 @@ void RemoteAuth::run() {
         WHBLogPrintf("RemoteAuth: fingerprint=%s", fp.c_str());
     }
 
-    // --- Step 7: Wait for pending_ticket then pending_login ---
     while (!stop_.load()) {
-        // Send heartbeat if due
+
         auto now = std::chrono::steady_clock::now();
         if (now >= next_hb) {
             ws_send("{\"op\":\"heartbeat\"}");
@@ -373,17 +346,17 @@ void RemoteAuth::run() {
         }
 
         std::string msg;
-        if (!ws_recv(msg, 3000)) continue; // timeout = check heartbeat, try again
+        if (!ws_recv(msg, 3000)) continue;
 
         std::string op = json_str(msg.c_str(), "op");
 
         if (op == "pending_ticket") {
-            // User scanned — decrypt user payload: "user_id:discriminator:avatar:username"
+
             std::string enc = json_str(msg.c_str(), "encrypted_user_payload");
             if (!enc.empty()) {
                 std::string payload;
                 if (decrypt_b64(enc, payload)) {
-                    // Last colon-delimited field is the username
+
                     size_t pos = payload.rfind(':');
                     std::string tag = (pos != std::string::npos)
                                       ? payload.substr(pos + 1) : payload;
@@ -404,7 +377,7 @@ void RemoteAuth::run() {
 
             std::string enc_token = json_str(resp.c_str(), "encrypted_token");
             if (enc_token.empty()) {
-                // Older API versions or error path may return plain token
+
                 std::string plain = json_str(resp.c_str(), "token");
                 if (!plain.empty()) {
                     std::lock_guard<std::mutex> lk(mutex_);
@@ -432,8 +405,8 @@ void RemoteAuth::run() {
             fail("Cancelled on mobile");
             return;
         }
-        // heartbeat_ack: silently ignore
+
     }
 }
 
-} // namespace Discord
+}

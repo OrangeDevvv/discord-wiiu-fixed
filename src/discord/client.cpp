@@ -13,13 +13,10 @@
 #include <coreinit/thread.h>
 
 static const char *CACHE_DIR      = "/vol/external01/wiiu/discord_wiiu/cache";
-static const int   CACHE_TTL_SECS = 14400; // 4 hours
+static const int   CACHE_TTL_SECS = 14400;
 
 namespace Discord {
 
-// ---- helpers ----------------------------------------------------------------
-
-// Strip one "key":{...} entry from a JSON string in-place (object values).
 static void strip_object_key(std::string &json, const char *key) {
     std::string needle = std::string("\"") + key + "\":{";
     size_t pos = 0;
@@ -48,12 +45,11 @@ static void strip_object_key(std::string &json, const char *key) {
     }
 }
 
-// Strip one "key":[...] entry from a JSON string in-place.
 static void strip_array_key(std::string &json, const char *key) {
     std::string needle = std::string("\"") + key + "\":[";
     size_t pos = 0;
     while ((pos = json.find(needle, pos)) != std::string::npos) {
-        size_t bracket = pos + needle.size() - 1; // points at '['
+        size_t bracket = pos + needle.size() - 1;
         int depth = 1;
         size_t i = bracket + 1;
         while (i < json.size() && depth > 0) {
@@ -72,14 +68,12 @@ static void strip_array_key(std::string &json, const char *key) {
             else if (c == ']') depth--;
             i++;
         }
-        // Replace the array contents with []
+
         json.replace(bracket, i - bracket, "[]");
         pos = bracket + 2;
     }
 }
 
-// Strip string-typed key: "key":"value" → "key":"" (keeps valid JSON, clears the value).
-// Used to zero out large inlined fields (waveform, placeholder) before staging.
 static void strip_string_key(std::string &json, const char *key) {
     std::string needle = std::string("\"") + key + "\":\"";
     size_t pos = 0;
@@ -96,9 +90,6 @@ static void strip_string_key(std::string &json, const char *key) {
     }
 }
 
-// Minimal JSON field extractors for the per-object channel fallback.
-// These avoid cJSON (and thus malloc) in the worker thread, preventing
-// heap corruption from concurrent malloc calls with the main thread.
 static std::string json_str_field(const char *obj, const char *end, const char *key) {
     const size_t klen = strlen(key);
     for (const char *p = obj; p + klen + 3 < end; p++) {
@@ -120,9 +111,7 @@ static std::string json_str_field(const char *obj, const char *end, const char *
                         case 'b': result += '\b'; break;
                         case 'f': result += '\f'; break;
                         case 'u': {
-                            // \uXXXX — decode 4 hex digits and emit UTF-8.
-                            // Handles surrogate pairs (\uD800–\uDBFF followed by \uDC00–\uDFFF)
-                            // for emoji above U+FFFF (e.g. 😀 = 😀).
+
                             auto hx = [](char c) -> uint32_t {
                                 if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
                                 if (c >= 'a' && c <= 'f') return (uint32_t)(c - 'a' + 10);
@@ -132,18 +121,18 @@ static std::string json_str_field(const char *obj, const char *end, const char *
                             if (v + 4 < end) {
                                 uint32_t cp = (hx(v[1]) << 12) | (hx(v[2]) << 8)
                                             | (hx(v[3]) <<  4) |  hx(v[4]);
-                                v += 4; // skip 4 hex digits; outer v++ skips 'u'
-                                // Surrogate pair: high surrogate + \uXXXX low surrogate
+                                v += 4;
+
                                 if (cp >= 0xD800u && cp <= 0xDBFFu
                                         && v + 6 < end && v[1] == '\\' && v[2] == 'u') {
                                     uint32_t lo = (hx(v[3]) << 12) | (hx(v[4]) << 8)
                                                 | (hx(v[5]) <<  4) |  hx(v[6]);
                                     if (lo >= 0xDC00u && lo <= 0xDFFFu) {
                                         cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
-                                        v += 6; // skip \uXXXX of low surrogate
+                                        v += 6;
                                     }
                                 }
-                                // Encode codepoint as UTF-8
+
                                 if (cp < 0x80u) {
                                     result += (char)cp;
                                 } else if (cp < 0x800u) {
@@ -160,7 +149,7 @@ static std::string json_str_field(const char *obj, const char *end, const char *
                                     result += (char)(0x80u | (cp & 0x3Fu));
                                 }
                             } else {
-                                result += 'u'; // truncated — treat literally
+                                result += 'u';
                             }
                             break;
                         }
@@ -207,7 +196,6 @@ static bool json_bool_field(const char *obj, const char *end, const char *key, b
     return def;
 }
 
-// Returns true if the field exists and its value is not JSON null.
 static bool json_field_is_nonnull(const char *obj, const char *end, const char *key) {
     const size_t klen = strlen(key);
     for (const char *p = obj; p + klen + 2 < end; p++) {
@@ -221,7 +209,6 @@ static bool json_field_is_nonnull(const char *obj, const char *end, const char *
     return false;
 }
 
-// Locate the span of a nested object value: "key":{...} → [out_s, out_e).
 static void json_obj_bounds(const char *obj, const char *end, const char *key,
                              const char **out_s, const char **out_e) {
     *out_s = *out_e = nullptr;
@@ -249,7 +236,6 @@ static void json_obj_bounds(const char *obj, const char *end, const char *key,
     }
 }
 
-// Parse message attachments without cJSON — walks the "attachments":[{...},...] array.
 static std::vector<Attachment> parse_attachments_raw(const char *obj, const char *end) {
     std::vector<Attachment> result;
     const char needle[] = "\"attachments\":[";
@@ -291,8 +277,6 @@ static std::vector<Attachment> parse_attachments_raw(const char *obj, const char
     return result;
 }
 
-// Parse a single message object from raw bytes — no cJSON, no separate heap allocation.
-// Used in the fallback path to avoid concurrent malloc races with the gateway thread.
 static Message parse_message_raw(const char *start, const char *end) {
     Message m;
     m.id         = json_str_field(start, end, "id");
@@ -318,9 +302,6 @@ static Message parse_message_raw(const char *start, const char *end) {
     return m;
 }
 
-// Collect (user_id, display_name) pairs from all "mentions":[...] arrays in raw JSON.
-// Scans for every occurrence so it works on both a single message object and a
-// full messages-array response (multiple messages, each with their own mentions).
 static std::vector<std::pair<std::string,std::string>>
 parse_mentions_from_raw(const char *obj, const char *end) {
     std::vector<std::pair<std::string,std::string>> result;
@@ -329,7 +310,7 @@ parse_mentions_from_raw(const char *obj, const char *end) {
     const char *p = obj;
     while (p + (ptrdiff_t)nl <= end) {
         if (memcmp(p, needle, nl) != 0) { p++; continue; }
-        p += nl; // past '['
+        p += nl;
         while (p < end) {
             while (p < end && (*p==' '||*p==','||*p=='\t'||*p=='\r'||*p=='\n')) p++;
             if (p >= end || *p == ']') break;
@@ -359,12 +340,11 @@ parse_mentions_from_raw(const char *obj, const char *end) {
                 }
             }
         }
-        // outer loop continues scanning for further "mentions":[ occurrences
+
     }
     return result;
 }
 
-// Replace <@id> and <@!id> in content with @display_name for all known mentions.
 static void apply_mention_replacements(
     std::string &content,
     const std::vector<std::pair<std::string,std::string>> &mentions)
@@ -372,7 +352,7 @@ static void apply_mention_replacements(
     for (const auto &mn : mentions) {
         const std::string &id   = mn.first;
         const std::string disp  = "@" + mn.second;
-        // <@!id> — older mobile mention format
+
         {
             const std::string pat = "<@!" + id + ">";
             size_t pos = 0;
@@ -381,7 +361,7 @@ static void apply_mention_replacements(
                 pos += disp.size();
             }
         }
-        // <@id>
+
         {
             const std::string pat = "<@" + id + ">";
             size_t pos = 0;
@@ -407,14 +387,8 @@ static int safe_int(cJSON *j, const char *key, int def = 0) {
     return def;
 }
 
-// Forward declarations for file-local JSON parsers (defined at bottom of file)
 static User    parse_user(cJSON *j);
 static Message parse_message(cJSON *j);
-
-// ---- disk channel cache -------------------------------------------------
-// Format: line 1 = unix timestamp, subsequent lines = TSV rows:
-//   channel_id TAB type TAB position TAB name TAB parent_id
-// Written with plain fprintf (no cJSON) to avoid malloc in the worker thread.
 
 static std::string channel_cache_path(const std::string &guild_id) {
     return std::string(CACHE_DIR) + "/" + guild_id + ".ch";
@@ -422,7 +396,7 @@ static std::string channel_cache_path(const std::string &guild_id) {
 
 static void save_channel_cache(const std::string &guild_id,
                                 const std::vector<Discord::Channel> &channels) {
-    mkdir(CACHE_DIR, 0755); // no-op if already exists
+    mkdir(CACHE_DIR, 0755);
     std::string path = channel_cache_path(guild_id);
     FILE *f = fopen(path.c_str(), "w");
     if (!f) { WHBLogPrintf("Cache: failed to open %s for write", path.c_str()); return; }
@@ -477,8 +451,6 @@ static bool load_channel_cache(const std::string &guild_id,
     return !out.empty();
 }
 
-// --- permission helpers (zero heap allocation) ---
-
 static inline bool ow_id_eq(const char *ow_s, const char *ow_e,
                               const char *id, size_t id_len) {
     for (const char *q = ow_s; q + (ptrdiff_t)(id_len + 6) <= ow_e; q++) {
@@ -503,7 +475,6 @@ static inline int ow_type(const char *ow_s, const char *ow_e) {
     return -1;
 }
 
-// Extract "key":"DIGITS" — Discord sends permission bitfields as strings.
 static inline long long ow_bits(const char *ow_s, const char *ow_e, const char *key, size_t kl) {
     for (const char *q = ow_s; q + (ptrdiff_t)(kl + 4) <= ow_e; q++) {
         if (q[0]=='"' && memcmp(q+1, key, kl)==0 && q[kl+1]=='"' && q[kl+2]==':' && q[kl+3]=='"') {
@@ -516,7 +487,6 @@ static inline long long ow_bits(const char *ow_s, const char *ow_e, const char *
     return 0;
 }
 
-// Parse role ID list from /guilds/{id}/members/@me response — no cJSON.
 static std::vector<std::string> parse_role_ids(const std::string &json) {
     std::vector<std::string> roles;
     const char *p = json.c_str(), *end = p + json.size();
@@ -537,29 +507,25 @@ static std::vector<std::string> parse_role_ids(const std::string &json) {
     return roles;
 }
 
-// Full Discord VIEW_CHANNEL resolution for a single channel object.
-// Applies: @everyone overwrite → role overwrites (accumulated) → member overwrite.
-// No heap allocations — uses only memcmp and integer arithmetic.
 static bool user_can_view_channel(const char *obj, const char *obj_end,
                                    const std::string &guild_id,
                                    const std::string &user_id,
                                    const std::vector<std::string> &user_roles) {
     static const long long VIEW = 1024LL;
 
-    // Locate "permission_overwrites":[
     const char po[] = "\"permission_overwrites\":";
     const size_t pol = sizeof(po) - 1;
     const char *p = obj;
     while (p + pol <= obj_end && memcmp(p, po, pol) != 0) p++;
-    if (p + pol > obj_end) return true; // no overwrites → inherits default (visible)
+    if (p + pol > obj_end) return true;
     p += pol;
     while (p < obj_end && *p != '[') p++;
     if (p >= obj_end) return true;
     p++;
 
-    long long ev_deny=0, ev_allow=0; // @everyone
-    long long ro_deny=0, ro_allow=0; // role (accumulated)
-    long long me_deny=0, me_allow=0; // member
+    long long ev_deny=0, ev_allow=0;
+    long long ro_deny=0, ro_allow=0;
+    long long me_deny=0, me_allow=0;
 
     while (p < obj_end) {
         while (p<obj_end && (*p==' '||*p==','||*p=='\t'||*p=='\r'||*p=='\n')) p++;
@@ -585,11 +551,11 @@ static bool user_can_view_channel(const char *obj, const char *obj_end,
 
         if (t == 0) {
             if (ow_id_eq(ow_s, ow_e, guild_id.c_str(), guild_id.size())) {
-                // @everyone role overwrite
+
                 ev_deny  = ow_bits(ow_s, ow_e, "deny",  4);
                 ev_allow = ow_bits(ow_s, ow_e, "allow", 5);
             } else {
-                // Check if user has this role
+
                 for (const auto &rid : user_roles) {
                     if (ow_id_eq(ow_s, ow_e, rid.c_str(), rid.size())) {
                         ro_deny  |= ow_bits(ow_s, ow_e, "deny",  4);
@@ -606,7 +572,6 @@ static bool user_can_view_channel(const char *obj, const char *obj_end,
         }
     }
 
-    // Apply resolution: base → @everyone → roles → member
     long long eff = VIEW;
     eff &= ~ev_deny;  eff |= ev_allow;
     eff &= ~ro_deny;  eff |= ro_allow;
@@ -614,42 +579,30 @@ static bool user_can_view_channel(const char *obj, const char *obj_end,
     return (eff & VIEW) != 0;
 }
 
-// Parse an array of channel objects from a JSON string.
-// Tries the whole array first; falls back to per-object parsing so one bad
-// entry doesn't discard all channels.  Strips permission_overwrites before
-// parsing (call strip_array_key before passing here if needed).
 static std::vector<Channel> parse_channels_from_str(std::string &json,
                                                      const std::string &guild_id,
                                                      const std::string &user_id,
                                                      const std::vector<std::string> &user_roles) {
-    // Sanitize: null bytes inside the string would truncate the C-string view
+
     for (char &c : json) if (c == '\0') c = ' ';
 
-    // Release excess capacity: after stripping, json.size() may be much smaller
-    // than json.capacity() (e.g. 68KB used, 164KB allocated).  Freeing the slack
-    // gives the per-object parse more contiguous heap to work with.
     json.shrink_to_fit();
 
-    // Per-object parse — never uses cJSON or any bulk malloc.
-    // Running cJSON_Parse in the worker thread races with the main thread's
-    // rendering mallocs on newlib's non-thread-safe heap; the per-object scanner
-    // avoids this by using only stack variables and fixed-size string returns.
     std::vector<Channel> out;
     int total_objs = 0, parse_ok = 0;
     const char *p = json.c_str();
     const char *end = p + json.size();
     while (p < end && *p != '[') p++;
     if (p >= end) return out;
-    p++; // skip '['
+    p++;
     WHBLogPrintf("Client: per-object scan starting, %zu bytes remaining", (size_t)(end - p));
 
     while (p < end) {
-        // Skip whitespace and commas
+
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
         if (p >= end || *p != '{') break;
         total_objs++;
 
-        // Find end of this object, tracking depth and strings
         const char *start = p;
         int depth = 0;
         bool in_str = false;
@@ -667,7 +620,6 @@ static std::vector<Channel> parse_channels_from_str(std::string &json,
         }
         if (depth != 0) break;
 
-        // Diagnostic: log first object size and periodic progress.
         if (total_objs == 1) {
             WHBLogPrintf("Client: first channel obj: %zu bytes (of %zu total)",
                          (size_t)(p - start), (size_t)(end - json.c_str()));
@@ -677,7 +629,6 @@ static std::vector<Channel> parse_channels_from_str(std::string &json,
             OSSleepTicks(OSMillisecondsToTicks(1));
         }
 
-        // Find the channel type with a raw byte scan.
         int ch_type = -1;
         for (const char *q = start; q + 6 < p && ch_type < 0; q++) {
             if (q[0] == '"' && q[1] == 't' && q[2] == 'y' && q[3] == 'p'
@@ -688,14 +639,11 @@ static std::vector<Channel> parse_channels_from_str(std::string &json,
                 ch_type = t;
             }
         }
-        // Skip voice/category/stage/thread channels — only keep text-like types.
+
         if (ch_type != 0 && ch_type != 5 && ch_type != 15 && ch_type != 16) continue;
 
-        // Skip channels the user cannot view (full role-aware permission check).
         if (!user_can_view_channel(start, p, guild_id, user_id, user_roles)) continue;
 
-        // Extract fields without cJSON to avoid malloc in the worker thread.
-        // Concurrent malloc from main thread + worker corrupts newlib's heap.
         Channel ch;
         ch.type      = (ChannelType)ch_type;
         ch.guild_id  = guild_id;
@@ -713,13 +661,12 @@ static std::vector<Channel> parse_channels_from_str(std::string &json,
     return out;
 }
 
-// Parse DM / group-DM channels from /users/@me/channels response — no cJSON.
 static std::vector<Channel> parse_dm_channels_from_str(const std::string &json) {
     std::vector<Channel> out;
     const char *p = json.c_str(), *end = p + json.size();
     while (p < end && *p != '[') p++;
     if (p >= end) return out;
-    p++; // past '['
+    p++;
 
     while (p < end) {
         while (p < end && (*p==' '||*p=='\t'||*p=='\r'||*p=='\n'||*p==',')) p++;
@@ -739,15 +686,15 @@ static std::vector<Channel> parse_dm_channels_from_str(const std::string &json) 
             p++;
         }
         int type = json_int_field(start, p, "type", -1);
-        if (type != 1 && type != 3) continue; // only DM and GROUP_DM
+        if (type != 1 && type != 3) continue;
 
         Channel ch;
         ch.type = (ChannelType)type;
         ch.id   = json_str_field(start, p, "id");
-        ch.name = json_str_field(start, p, "name"); // GROUP_DM may have explicit name
+        ch.name = json_str_field(start, p, "name");
 
         if (ch.name.empty()) {
-            // Extract first recipient — find "recipients":[ then scan the first {...}
+
             const char rn[] = "\"recipients\":[";
             const size_t rnl = sizeof(rn) - 1;
             const char *rp = start;
@@ -783,8 +730,6 @@ static std::vector<Channel> parse_dm_channels_from_str(const std::string &json) 
     return out;
 }
 
-// ---- Client -----------------------------------------------------------------
-
 Client::Client(const std::string &token) : token_(token) {}
 
 Client::~Client() { shutdown(); }
@@ -793,7 +738,6 @@ bool Client::init() {
     rest_    = std::make_unique<RestClient>(token_);
     gateway_ = std::make_unique<Gateway>(token_, event_queue_);
 
-    // Fetch current user
     std::string me_json = rest_->get("/users/@me");
     if (me_json.empty()) {
         WHBLogPrint("Client: failed to fetch /users/@me");
@@ -830,8 +774,6 @@ void Client::poll() {
     }
 }
 
-// ---- event dispatch ---------------------------------------------------------
-
 void Client::handle_event(GatewayEvent &ev) {
     switch (ev.type) {
         case GatewayEventType::READY:
@@ -858,7 +800,7 @@ void Client::handle_event(GatewayEvent &ev) {
             break;
         case GatewayEventType::RECONNECT:
         case GatewayEventType::INVALID_SESSION:
-            // Gateway handles reconnect internally; just log
+
             WHBLogPrintf("Client: gateway %s event",
                 ev.type == GatewayEventType::RECONNECT ? "RECONNECT" : "INVALID_SESSION");
             break;
@@ -867,17 +809,10 @@ void Client::handle_event(GatewayEvent &ev) {
     }
 }
 
-// ---- event handlers ---------------------------------------------------------
-
 void Client::handle_ready(const std::string &json) {
-    // self was already fetched from /users/@me in init() before any threads
-    // started — do NOT re-parse it here. Parsing the large READY JSON with
-    // cJSON races with the gateway WebSocket thread's concurrent mallocs on
-    // newlib's non-thread-safe heap. Use raw byte scanners instead.
 
     const char *p = json.c_str(), *end = p + json.size();
 
-    // Locate "guilds":[
     const char gneedle[] = "\"guilds\":[";
     const size_t gnl = sizeof(gneedle) - 1;
     const char *gp = p;
@@ -887,13 +822,12 @@ void Client::handle_ready(const std::string &json) {
     std::unordered_map<std::string, std::vector<Channel>> ch_cache;
 
     if (gp + (ptrdiff_t)gnl <= end) {
-        gp += gnl; // past '['
+        gp += gnl;
         while (gp < end) {
             while (gp < end && (*gp==' '||*gp=='\t'||*gp=='\r'||*gp=='\n'||*gp==',')) gp++;
             if (gp >= end || *gp == ']') break;
             if (*gp != '{') break;
 
-            // Find bounds of this guild object
             const char *gs = gp;
             int depth = 0; bool in_str = false;
             while (gp < end) {
@@ -917,7 +851,6 @@ void Client::handle_ready(const std::string &json) {
             if (guild.id.empty()) continue;
             guilds.push_back(guild);
 
-            // Cache channels embedded in READY (user-token clients get full data here)
             const char chneedle[] = "\"channels\":[";
             const size_t chnl = sizeof(chneedle) - 1;
             const char *cp = gs;
@@ -1033,7 +966,6 @@ void Client::handle_guild_create(const std::string &json) {
     guild.available = !json_bool_field(p, end, "unavailable", false);
     if (guild.id.empty()) return;
 
-    // Extract channels sub-array — same type filtering as READY handler
     std::vector<Channel> chans;
     const char chneedle[] = "\"channels\":[";
     const size_t chnl = sizeof(chneedle) - 1;
@@ -1096,7 +1028,7 @@ void Client::handle_guild_create(const std::string &json) {
 void Client::handle_channel_create(const std::string &json) {
     const char *p = json.c_str(), *end = p + json.size();
     int ch_type = json_int_field(p, end, "type", -1);
-    // Only track text-like channel types
+
     if (ch_type != 0 && ch_type != 5 && ch_type != 15 && ch_type != 16) return;
 
     Channel ch;
@@ -1129,15 +1061,10 @@ void Client::handle_typing_start(const std::string &json) {
     if (on_typing_start) on_typing_start(ev);
 }
 
-// ---- REST operations --------------------------------------------------------
-
 bool Client::fetch_guilds() {
     std::string json = rest_->get("/users/@me/guilds?with_counts=true");
     if (json.empty()) return false;
 
-    // Raw array scanner — avoids cJSON/malloc on the main thread, which would
-    // race with the gateway recv thread's concurrent string allocations on
-    // newlib's non-thread-safe heap and cause heap corruption on exit.
     const char *p   = json.c_str();
     const char *end = p + json.size();
     while (p < end && *p != '[') p++;
@@ -1178,7 +1105,7 @@ bool Client::fetch_guilds() {
 }
 
 bool Client::fetch_channels(const std::string &guild_id) {
-    // Use GUILD_CREATE cache if available (avoids REST round-trip, works for user tokens)
+
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto it = guild_channels_cache_.find(guild_id);
@@ -1193,7 +1120,6 @@ bool Client::fetch_channels(const std::string &guild_id) {
         }
     }
 
-    // Fallback: fetch via REST
     WHBLogPrintf("Client: fetching channels via REST for %s", guild_id.c_str());
     std::string json = rest_->get("/guilds/" + guild_id + "/channels");
     if (json.empty()) {
@@ -1234,8 +1160,6 @@ bool Client::fetch_messages(const std::string &channel_id, int limit) {
     std::string json = rest_->get(ep);
     if (json.empty()) return false;
 
-    // Strip fields we don't render that can be very large (forum thread objects,
-    // embeds, interactive components, reactions, mention user objects).
     strip_object_key(json, "thread");
     strip_object_key(json, "referenced_message");
     strip_array_key(json, "embeds");
@@ -1244,7 +1168,6 @@ bool Client::fetch_messages(const std::string &channel_id, int limit) {
     strip_array_key(json, "mentions");
     strip_array_key(json, "sticker_items");
 
-    // Null-byte sanitization
     for (char &c : json) if (c == '\0') c = ' ';
 
     cJSON *arr = cJSON_Parse(json.c_str());
@@ -1257,7 +1180,6 @@ bool Client::fetch_messages(const std::string &channel_id, int limit) {
     }
     cJSON_Delete(arr);
 
-    // Discord returns newest first; reverse for chronological display
     std::reverse(msgs.begin(), msgs.end());
 
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1317,7 +1239,7 @@ void Client::channel_worker() {
         }
 
         if (do_dm) {
-            // ---- DM channel list fetch ----
+
             WHBLogPrintf("Client worker: fetching DM list");
             std::string json;
             {
@@ -1334,10 +1256,9 @@ void Client::channel_worker() {
             channels_loading_.store(false);
 
         } else if (!guild_id.empty()) {
-            // ---- channel list fetch ----
+
             WHBLogPrintf("Client worker: channels for %s", guild_id.c_str());
 
-            // Fetch current user's role IDs in this guild for permission filtering.
             std::string user_id;
             std::vector<std::string> user_roles;
             {
@@ -1383,7 +1304,7 @@ void Client::channel_worker() {
             channels_loading_.store(false);
 
         } else {
-            // ---- message fetch ----
+
             WHBLogPrintf("Client worker: messages for %s (limit %d)", channel_id.c_str(), msg_limit);
             char ep[192];
             snprintf(ep, sizeof(ep), "/channels/%s/messages?limit=%d",
@@ -1401,11 +1322,8 @@ void Client::channel_worker() {
                 continue;
             }
 
-            // Collect mention display names BEFORE stripping the array — the
-            // raw scanner reads the full user objects inside "mentions":[...].
             auto mentions = parse_mentions_from_raw(json.c_str(), json.c_str() + json.size());
 
-            // Strip before staging — string ops only, no cJSON/malloc here.
             strip_object_key(json, "thread");
             strip_object_key(json, "referenced_message");
             strip_object_key(json, "interaction_metadata");
@@ -1424,7 +1342,6 @@ void Client::channel_worker() {
             strip_string_key(json, "proxy_url");
             for (char &c : json) if (c == '\0') c = ' ';
 
-            // Stage raw JSON and mention map for the main thread to parse.
             {
                 std::lock_guard<std::mutex> lock(msg_result_mutex_);
                 msg_result_channel_id_ = channel_id;
@@ -1439,7 +1356,7 @@ void Client::channel_worker() {
 }
 
 bool Client::start_channel_load(const std::string &guild_id) {
-    // Check cache first — instant path, worker thread not involved
+
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto it = guild_channels_cache_.find(guild_id);
@@ -1458,7 +1375,6 @@ bool Client::start_channel_load(const std::string &guild_id) {
         state_.messages.clear();
     }
 
-    // Check disk cache before queuing a REST fetch
     {
         std::vector<Channel> disk_chans;
         if (load_channel_cache(guild_id, disk_chans) && !disk_chans.empty()) {
@@ -1472,7 +1388,6 @@ bool Client::start_channel_load(const std::string &guild_id) {
         }
     }
 
-    // Queue work for the persistent worker thread — never blocks the main thread
     {
         std::lock_guard<std::mutex> lock(ch_result_mutex_);
         ch_result_ready_ = false;
@@ -1480,7 +1395,7 @@ bool Client::start_channel_load(const std::string &guild_id) {
     channels_loading_.store(true);
     {
         std::lock_guard<std::mutex> lock(ch_work_mutex_);
-        ch_pending_guild_ = guild_id;   // latest request wins
+        ch_pending_guild_ = guild_id;
     }
     return false;
 }
@@ -1497,7 +1412,7 @@ bool Client::drain_channel_result() {
     }
     {
         std::lock_guard<std::mutex> slock(state_mutex_);
-        // Only apply if the user hasn't navigated away to a different guild
+
         if (guild_id == state_.selected_guild_id) {
             guild_channels_cache_[guild_id] = chans;
             state_.channels = std::move(chans);
@@ -1547,8 +1462,6 @@ bool Client::drain_message_result() {
         msg_result_http_code_ = 0;
     }
 
-    // 403 = user can't access this channel. Remove from memory and re-save the
-    // disk cache without it, so the next launch loads a clean list immediately.
     if (http_code == 403) {
         WHBLogPrintf("Client: channel %s inaccessible (403), removing", channel_id.c_str());
         std::string guild_id;
@@ -1571,10 +1484,6 @@ bool Client::drain_message_result() {
         return true;
     }
 
-    // Zero-allocation per-object message parse.
-    // cJSON_Parse on the main thread races with the gateway thread's WebSocket
-    // malloc calls on newlib's non-thread-safe heap. parse_message_raw avoids
-    // all bulk allocations: it only constructs the output std::string fields.
     std::vector<Message> msgs;
     {
         const char *p   = raw_json.c_str();
@@ -1613,7 +1522,7 @@ bool Client::drain_message_result() {
         std::lock_guard<std::mutex> slock(state_mutex_);
         if (channel_id == state_.selected_channel_id) {
             if (is_refresh && !state_.messages.empty()) {
-                // Merge: append any message IDs not already present, then re-sort
+
                 std::unordered_set<std::string> seen;
                 seen.reserve(state_.messages.size());
                 for (const auto &m : state_.messages) seen.insert(m.id);
@@ -1652,8 +1561,6 @@ bool Client::start_dm_load() {
     }
     return false;
 }
-
-// ---- parsers (file-local) ---------------------------------------------------
 
 static User parse_user(cJSON *j) {
     User u;
@@ -1698,4 +1605,4 @@ static Message parse_message(cJSON *j) {
     return m;
 }
 
-} // namespace Discord
+}

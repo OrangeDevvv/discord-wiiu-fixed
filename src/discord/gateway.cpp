@@ -33,10 +33,10 @@ bool Gateway::do_ws_connect() {
                       : resume_gateway_url_.c_str();
 
     curl_easy_setopt(curl_ws_, CURLOPT_URL, url);
-    curl_easy_setopt(curl_ws_, CURLOPT_CONNECT_ONLY, 2L);  // WebSocket mode
+    curl_easy_setopt(curl_ws_, CURLOPT_CONNECT_ONLY, 2L);
     curl_easy_setopt(curl_ws_, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl_ws_, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl_ws_, CURLOPT_TIMEOUT, 0L);         // no timeout on recv
+    curl_easy_setopt(curl_ws_, CURLOPT_TIMEOUT, 0L);
     curl_easy_setopt(curl_ws_, CURLOPT_CONNECTTIMEOUT, 15L);
 
     CURLcode res = curl_easy_perform(curl_ws_);
@@ -64,7 +64,7 @@ void Gateway::disconnect() {
     connected_.store(false);
     if (recv_thread_.joinable()) recv_thread_.join();
     if (curl_ws_) {
-        // Send close frame
+
         size_t sent = 0;
         curl_ws_send(curl_ws_, "", 0, &sent, 0, CURLWS_CLOSE);
         curl_easy_cleanup(curl_ws_);
@@ -81,13 +81,11 @@ bool Gateway::send_message(const std::string &json) {
     return res == CURLE_OK;
 }
 
-// Remove a top-level JSON array by key, replacing its content with [].
-// Operates on the raw string so we can strip before cJSON_Parse.
 static void strip_array_key(std::string &json, const char *key) {
     std::string pattern = std::string("\"") + key + "\":[";
     size_t pos = json.find(pattern);
     while (pos != std::string::npos) {
-        size_t arr_start = pos + pattern.size() - 1;  // index of '['
+        size_t arr_start = pos + pattern.size() - 1;
         int depth = 0;
         bool in_str = false;
         size_t p = arr_start;
@@ -115,13 +113,13 @@ void Gateway::recv_loop() {
     char buf[65536];
 
     while (!stop_.load()) {
-        // ---- heartbeat timer ----
+
         auto now = std::chrono::steady_clock::now();
         if (now >= next_heartbeat_ && connected_.load()) {
             if (!heartbeat_ack_received_) {
                 WHBLogPrint("GW heartbeat ACK missing, reconnecting");
                 connected_.store(false);
-                // Reconnect logic below
+
             } else {
                 send_heartbeat();
                 heartbeat_ack_received_ = false;
@@ -130,9 +128,7 @@ void Gateway::recv_loop() {
         }
 
         if (!connected_.load()) {
-            // Attempt reconnect — hold g_http_mutex so the new TLS handshake is
-            // serialised with any other TLS work (avatar_worker, channel_worker).
-            // Concurrent TLS handshakes deadlock the Wii U mbedTLS stack.
+
             frag_buf_.clear();
             bool ok;
             {
@@ -144,7 +140,7 @@ void Gateway::recv_loop() {
                 heartbeat_ack_received_ = true;
                 if (!session_id_.empty())
                     send_resume();
-                // HELLO will set up heartbeat again
+
             } else {
                 OSSleepTicks(OSMillisecondsToTicks(5000));
             }
@@ -169,29 +165,21 @@ void Gateway::recv_loop() {
 
         if (!meta || recv_len == 0) continue;
 
-        // Handle close frames
         if (meta->flags & CURLWS_CLOSE) {
             WHBLogPrint("GW received CLOSE frame");
             connected_.store(false);
             continue;
         }
 
-        // Handle ping
         if (meta->flags & CURLWS_PING) {
             size_t sent = 0;
             curl_ws_send(curl_ws_, buf, recv_len, &sent, 0, CURLWS_PONG);
             continue;
         }
 
-        // Accumulate fragmented frames; bytesleft > 0 means more chunks incoming
         frag_buf_.append(buf, recv_len);
         if (meta->bytesleft > 0) continue;
 
-        // Strip arrays we never use from GUILD_CREATE and READY before cJSON
-        // ever sees them.  Roles, emojis, and stickers alone can be several MB
-        // on large servers; members/presences can be tens of MB.
-        // strip_array_key is a no-op when a key is absent, so this is safe for
-        // any event type.
         {
             bool is_guild = frag_buf_.find("\"GUILD_CREATE\"") != std::string::npos;
             bool is_ready = !is_guild &&
@@ -202,7 +190,7 @@ void Gateway::recv_loop() {
                     "stage_instances", "embedded_activities",
                     "roles", "emojis", "stickers",
                     "guild_scheduled_events", "soundboard_sounds",
-                    "permission_overwrites",  // per-channel, can be large on big servers
+                    "permission_overwrites",
                     nullptr
                 };
                 size_t before = frag_buf_.size();
@@ -333,7 +321,6 @@ void Gateway::send_heartbeat() {
     }
 }
 
-// Strip optional "Bot " prefix — IDENTIFY and RESUME always use the raw token.
 static std::string raw_token(const std::string &token) {
     if (token.size() > 4 && token.substr(0, 4) == "Bot ")
         return token.substr(4);
@@ -355,11 +342,10 @@ void Gateway::send_identify() {
     cJSON_AddStringToObject(d, "token", tok.c_str());
 
     if (bot) {
-        // Bot tokens use intents to opt into event categories
+
         cJSON_AddNumberToObject(d, "intents", DEFAULT_INTENTS);
     } else {
-        // User tokens use capabilities instead of intents;
-        // 16381 enables guilds, messages, presence, and most client events
+
         cJSON_AddNumberToObject(d, "capabilities", 16381);
     }
 
@@ -369,8 +355,7 @@ void Gateway::send_identify() {
         cJSON_AddStringToObject(props, "browser", "wiiu-discord");
         cJSON_AddStringToObject(props, "device",  "Nintendo Wii U");
     } else {
-        // User connections must present browser-like properties or Discord
-        // will close the session with an INVALID_SESSION.
+
         cJSON_AddStringToObject(props, "os",      "Windows");
         cJSON_AddStringToObject(props, "browser", "Chrome");
         cJSON_AddStringToObject(props, "device",  "");
@@ -395,7 +380,7 @@ void Gateway::send_identify() {
     cJSON_AddItemToObject(d, "presence", presence);
 
     if (!bot) {
-        // client_state lets the gateway know we start from a clean slate
+
         cJSON *cs = cJSON_CreateObject();
         cJSON_AddItemToObject(cs, "guild_versions", cJSON_CreateObject());
         cJSON_AddStringToObject(cs, "highest_last_message_id", "0");
@@ -437,4 +422,4 @@ void Gateway::send_resume() {
     }
 }
 
-} // namespace Discord
+}

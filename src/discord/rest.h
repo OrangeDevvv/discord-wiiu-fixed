@@ -5,14 +5,11 @@
 
 namespace Discord {
 
-// Thin wrapper around libcurl for Discord's REST API.
-// All calls are synchronous. Use from a worker thread if needed.
 class RestClient {
 public:
     explicit RestClient(const std::string &token);
     ~RestClient();
 
-    // Returns response body; empty string on failure.
     std::string get(const std::string &endpoint);
     std::string post(const std::string &endpoint, const std::string &json_body);
     std::string patch(const std::string &endpoint, const std::string &json_body);
@@ -31,4 +28,4 @@ private:
     CURL       *curl_ = nullptr;
 };
 
-} // namespace Discord
+}
