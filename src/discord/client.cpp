@@ -1503,8 +1503,8 @@ void Client::apply_guild_order(std::vector<Guild> &guilds) const {
     for (size_t i = 0; i < guild_order_.size(); i++) idx[guild_order_[i]] = (int)i;
     std::stable_sort(guilds.begin(), guilds.end(), [&](const Guild &a, const Guild &b) {
         auto ia = idx.find(a.id), ib = idx.find(b.id);
-        int ka = ia == idx.end() ? -1 : ia->second;
-        int kb = ib == idx.end() ? -1 : ib->second;
+        int ka = ia == idx.end() ? 1 << 30 : ia->second;
+        int kb = ib == idx.end() ? 1 << 30 : ib->second;
         return ka < kb;
     });
 }
