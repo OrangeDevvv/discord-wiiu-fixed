@@ -54,6 +54,10 @@ std::string RestClient::request(const std::string &method,
         curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, "PATCH");
         curl_easy_setopt(curl_, CURLOPT_POSTFIELDS, body.c_str());
         curl_easy_setopt(curl_, CURLOPT_POSTFIELDSIZE, (long)body.size());
+    } else if (method == "PUT") {
+        curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, "PUT");
+        curl_easy_setopt(curl_, CURLOPT_POSTFIELDS, "");
+        curl_easy_setopt(curl_, CURLOPT_POSTFIELDSIZE, 0L);
     } else if (method == "DELETE") {
         curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, "DELETE");
     }
@@ -80,6 +84,10 @@ std::string RestClient::post(const std::string &endpoint, const std::string &bod
 
 std::string RestClient::patch(const std::string &endpoint, const std::string &body) {
     return request("PATCH", endpoint, body);
+}
+
+std::string RestClient::put(const std::string &endpoint) {
+    return request("PUT", endpoint, {});
 }
 
 std::string RestClient::del(const std::string &endpoint) {

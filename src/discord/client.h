@@ -37,7 +37,12 @@ public:
     bool fetch_guilds();
     bool fetch_channels(const std::string &guild_id);
     bool fetch_messages(const std::string &channel_id, int limit = 50);
-    bool send_message(const std::string &channel_id, const std::string &content);
+    bool send_message(const std::string &channel_id, const std::string &content,
+                      const std::string &reply_to = "");
+    bool delete_message(const std::string &channel_id, const std::string &message_id);
+    bool add_reaction(const std::string &channel_id, const std::string &message_id,
+                      const std::string &emoji_encoded);
+    std::string display_name_for(const std::string &user_id);
 
     bool start_dm_load();
 
@@ -62,6 +67,9 @@ public:
 
 private:
     void handle_event(GatewayEvent &ev);
+    std::unordered_map<std::string, std::string> channel_name_map();
+    void apply_guild_order(std::vector<Guild> &guilds) const;
+    std::vector<std::string> guild_order_;
     void handle_ready(const std::string &json);
     void handle_message_create(const std::string &json);
     void handle_message_update(const std::string &json);

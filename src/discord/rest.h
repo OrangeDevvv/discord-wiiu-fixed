@@ -14,6 +14,7 @@ public:
     std::string post(const std::string &endpoint, const std::string &json_body);
     std::string patch(const std::string &endpoint, const std::string &json_body);
     std::string del(const std::string &endpoint);
+    std::string put(const std::string &endpoint);
 
     int last_http_code() const { return last_http_code_; }
 

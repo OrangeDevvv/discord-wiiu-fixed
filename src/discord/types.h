@@ -19,6 +19,7 @@ struct Guild {
     std::string name;
     std::string icon;
     bool available = true;
+    int order = 0;
 };
 
 enum class ChannelType : int {
@@ -40,6 +41,9 @@ struct Channel {
     ChannelType type = ChannelType::GUILD_TEXT;
     int position = 0;
     std::string parent_id;
+    std::string last_message_id;
+    bool collapsed = false;
+    int unread_hint = 0;
 };
 
 struct Attachment {
@@ -48,6 +52,33 @@ struct Attachment {
     std::string content_type;
     std::string url;
     int size = 0;
+};
+
+struct EmbedField {
+    std::string name;
+    std::string value;
+    bool inline_field = false;
+};
+
+struct Embed {
+    std::string title;
+    std::string description;
+    std::string url;
+    std::string author;
+    std::string footer;
+    std::string provider;
+    std::string image_url;
+    std::string thumb_url;
+    int color = 0;
+    bool has_color = false;
+    std::vector<EmbedField> fields;
+};
+
+struct Reaction {
+    std::string emoji_name;
+    std::string emoji_id;
+    int count = 0;
+    bool me = false;
 };
 
 struct Message {
@@ -60,6 +91,12 @@ struct Message {
     bool edited = false;
     bool pinned = false;
     std::vector<Attachment> attachments;
+    std::vector<Embed> embeds;
+    std::vector<Reaction> reactions;
+    int type = 0;
+    std::string reply_author;
+    std::string reply_content;
+    bool has_reply = false;
 };
 
 struct TypingEvent {

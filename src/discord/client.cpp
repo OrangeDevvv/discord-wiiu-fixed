@@ -236,70 +236,227 @@ static void json_obj_bounds(const char *obj, const char *end, const char *key,
     }
 }
 
-static std::vector<Attachment> parse_attachments_raw(const char *obj, const char *end) {
-    std::vector<Attachment> result;
-    const char needle[] = "\"attachments\":[";
-    const size_t nl = sizeof(needle) - 1;
-    const char *p = obj;
-    while (p + nl <= end) {
-        if (memcmp(p, needle, nl) == 0) break;
-        p++;
-    }
-    if (p + nl > end) return result;
-    p += nl;
+struct JV { const char *s = nullptr; const char *e = nullptr; bool ok() const { return s && e && s < e; } };
 
-    while (p < end) {
-        while (p < end && (*p==' '||*p==','||*p=='\t'||*p=='\r'||*p=='\n')) p++;
-        if (p >= end || *p == ']') break;
-        if (*p != '{') break;
-        const char *as = p;
-        int depth = 0; bool in_str = false;
+static const char *jv_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+    return p;
+}
+
+static const char *jv_skip_value(const char *p, const char *end) {
+    if (p >= end) return end;
+    if (*p == '"') {
+        p++;
+        while (p < end) {
+            if (*p == '\\') { p += 2; continue; }
+            if (*p == '"') { p++; break; }
+            p++;
+        }
+        return p < end ? p : end;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        bool in_str = false;
         while (p < end) {
             char c = *p;
             if (in_str) {
-                if (c=='\\') { p++; if (p<end) p++; continue; }
-                if (c=='"')  { in_str=false; p++; continue; }
-            } else {
-                if (c=='"')  { in_str=true;  p++; continue; }
-                if (c=='{')  { depth++; p++; continue; }
-                if (c=='}')  { depth--; p++; if (!depth) break; continue; }
+                if (c == '\\') { p += 2; continue; }
+                if (c == '"') in_str = false;
+                p++;
+                continue;
             }
+            if (c == '"') { in_str = true; p++; continue; }
+            if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') { depth--; if (depth == 0) { p++; break; } }
             p++;
         }
-        Attachment att;
-        att.id           = json_str_field(as, p, "id");
-        att.filename     = json_str_field(as, p, "filename");
-        att.content_type = json_str_field(as, p, "content_type");
-        att.url          = json_str_field(as, p, "url");
-        att.size         = json_int_field(as, p, "size");
-        result.push_back(att);
+        return p < end ? p : end;
     }
+    while (p < end && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+static JV jv_get(JV obj, const char *key) {
+    JV out;
+    if (!obj.ok() || *obj.s != '{') return out;
+    const size_t klen = strlen(key);
+    const char *p = obj.s + 1;
+    while (p < obj.e) {
+        p = jv_skip_ws(p, obj.e);
+        if (p >= obj.e || *p == '}') break;
+        if (*p != '"') break;
+        const char *ks = p + 1;
+        const char *kend = jv_skip_value(p, obj.e);
+        const char *ke = kend - 1;
+        p = kend;
+        p = jv_skip_ws(p, obj.e);
+        if (p >= obj.e || *p != ':') break;
+        p++;
+        p = jv_skip_ws(p, obj.e);
+        const char *vs = p;
+        const char *ve = jv_skip_value(p, obj.e);
+        if ((size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+            out.s = vs;
+            out.e = ve;
+            return out;
+        }
+        p = ve;
+    }
+    return out;
+}
+
+static std::string jv_string_value(JV v) {
+    if (!v.ok() || *v.s != '"') return {};
+    std::string raw(v.s, v.e);
+    std::string wrapped = "{\"k\":" + raw + "}";
+    return json_str_field(wrapped.c_str(), wrapped.c_str() + wrapped.size(), "k");
+}
+
+static int jv_int(JV v, int def = 0) {
+    if (!v.ok()) return def;
+    const char *p = v.s;
+    int sign = 1;
+    if (*p == '-') { sign = -1; p++; }
+    if (p >= v.e || *p < '0' || *p > '9') return def;
+    long long t = 0;
+    while (p < v.e && *p >= '0' && *p <= '9') {
+        t = t * 10 + (*p++ - '0');
+        if (t > 2147483647LL) t = 2147483647LL;
+    }
+    return (int)(sign * t);
+}
+
+static bool jv_bool(JV v, bool def = false) {
+    if (!v.ok()) return def;
+    if (v.e - v.s >= 4 && memcmp(v.s, "true", 4) == 0) return true;
+    if (v.e - v.s >= 5 && memcmp(v.s, "false", 5) == 0) return false;
+    return def;
+}
+
+static bool jv_nonnull(JV v) {
+    return v.ok() && !(v.e - v.s >= 4 && memcmp(v.s, "null", 4) == 0);
+}
+
+static std::string jget_str(JV obj, const char *key) { return jv_string_value(jv_get(obj, key)); }
+
+template <typename F>
+static void jv_each(JV arr, F fn) {
+    if (!arr.ok() || *arr.s != '[') return;
+    const char *p = arr.s + 1;
+    while (p < arr.e) {
+        p = jv_skip_ws(p, arr.e);
+        if (p >= arr.e || *p == ']') break;
+        const char *ve = jv_skip_value(p, arr.e);
+        JV v; v.s = p; v.e = ve;
+        fn(v);
+        if (ve <= p) break;
+        p = ve;
+    }
+}
+
+static std::vector<Attachment> parse_attachments_jv(JV msg) {
+    std::vector<Attachment> result;
+    jv_each(jv_get(msg, "attachments"), [&](JV a) {
+        Attachment att;
+        att.id           = jget_str(a, "id");
+        att.filename     = jget_str(a, "filename");
+        att.content_type = jget_str(a, "content_type");
+        att.url          = jget_str(a, "url");
+        att.size         = jv_int(jv_get(a, "size"));
+        result.push_back(att);
+    });
     return result;
 }
 
+static std::vector<Embed> parse_embeds_jv(JV msg) {
+    std::vector<Embed> result;
+    jv_each(jv_get(msg, "embeds"), [&](JV e) {
+        if (result.size() >= 4) return;
+        Embed em;
+        em.title       = jget_str(e, "title");
+        em.description = jget_str(e, "description");
+        em.url         = jget_str(e, "url");
+        JV col = jv_get(e, "color");
+        if (jv_nonnull(col)) { em.color = jv_int(col); em.has_color = true; }
+        em.author   = jget_str(jv_get(e, "author"), "name");
+        em.footer   = jget_str(jv_get(e, "footer"), "text");
+        em.provider = jget_str(jv_get(e, "provider"), "name");
+        em.image_url = jget_str(jv_get(e, "image"), "url");
+        em.thumb_url = jget_str(jv_get(e, "thumbnail"), "url");
+        jv_each(jv_get(e, "fields"), [&](JV f) {
+            if (em.fields.size() >= 8) return;
+            EmbedField ef;
+            ef.name  = jget_str(f, "name");
+            ef.value = jget_str(f, "value");
+            ef.inline_field = jv_bool(jv_get(f, "inline"));
+            em.fields.push_back(ef);
+        });
+        if (em.description.size() > 600) em.description.resize(600);
+        bool any = !em.title.empty() || !em.description.empty() || !em.fields.empty()
+                || !em.image_url.empty() || !em.thumb_url.empty() || !em.author.empty();
+        if (any) result.push_back(std::move(em));
+    });
+    return result;
+}
+
+static std::vector<Reaction> parse_reactions_jv(JV msg) {
+    std::vector<Reaction> result;
+    jv_each(jv_get(msg, "reactions"), [&](JV r) {
+        if (result.size() >= 12) return;
+        Reaction re;
+        JV emoji = jv_get(r, "emoji");
+        re.emoji_name = jget_str(emoji, "name");
+        re.emoji_id   = jget_str(emoji, "id");
+        re.count      = jv_int(jv_get(r, "count"));
+        re.me         = jv_bool(jv_get(r, "me"));
+        result.push_back(re);
+    });
+    return result;
+}
+
+static User parse_user_jv(JV u) {
+    User user;
+    user.id            = jget_str(u, "id");
+    user.username      = jget_str(u, "username");
+    user.discriminator = jget_str(u, "discriminator");
+    user.global_name   = jget_str(u, "global_name");
+    user.avatar        = jget_str(u, "avatar");
+    user.bot           = jv_bool(jv_get(u, "bot"));
+    return user;
+}
+
 static Message parse_message_raw(const char *start, const char *end) {
-    Message m;
-    m.id         = json_str_field(start, end, "id");
-    m.channel_id = json_str_field(start, end, "channel_id");
-    m.guild_id   = json_str_field(start, end, "guild_id");
-    m.content    = json_str_field(start, end, "content");
-    m.timestamp  = json_str_field(start, end, "timestamp");
-    m.pinned     = json_bool_field(start, end, "pinned");
-    m.edited     = json_field_is_nonnull(start, end, "edited_timestamp");
+    JV m; m.s = start; m.e = end;
+    while (m.s < m.e && *m.s != '{') m.s++;
+    Message msg;
+    msg.id         = jget_str(m, "id");
+    msg.channel_id = jget_str(m, "channel_id");
+    msg.guild_id   = jget_str(m, "guild_id");
+    msg.content    = jget_str(m, "content");
+    msg.timestamp  = jget_str(m, "timestamp");
+    msg.pinned     = jv_bool(jv_get(m, "pinned"));
+    msg.edited     = jv_nonnull(jv_get(m, "edited_timestamp"));
+    msg.type       = jv_int(jv_get(m, "type"));
+    msg.author     = parse_user_jv(jv_get(m, "author"));
+    msg.attachments = parse_attachments_jv(m);
+    msg.embeds      = parse_embeds_jv(m);
+    msg.reactions   = parse_reactions_jv(m);
 
-    const char *auth_s = nullptr, *auth_e = nullptr;
-    json_obj_bounds(start, end, "author", &auth_s, &auth_e);
-    if (auth_s && auth_e) {
-        m.author.id            = json_str_field(auth_s, auth_e, "id");
-        m.author.username      = json_str_field(auth_s, auth_e, "username");
-        m.author.discriminator = json_str_field(auth_s, auth_e, "discriminator");
-        m.author.global_name   = json_str_field(auth_s, auth_e, "global_name");
-        m.author.avatar        = json_str_field(auth_s, auth_e, "avatar");
-        m.author.bot           = json_bool_field(auth_s, auth_e, "bot");
+    JV ref = jv_get(m, "referenced_message");
+    if (jv_nonnull(ref) && *ref.s == '{') {
+        User ra = parse_user_jv(jv_get(ref, "author"));
+        msg.reply_author  = ra.global_name.empty() ? ra.username : ra.global_name;
+        msg.reply_content = jget_str(ref, "content");
+        if (msg.reply_content.empty()) {
+            JV ra2 = jv_get(ref, "attachments");
+            if (ra2.ok() && ra2.e - ra2.s > 2) msg.reply_content = "[attachment]";
+            else if (jv_get(ref, "embeds").ok() && jv_get(ref, "embeds").e - jv_get(ref, "embeds").s > 2)
+                msg.reply_content = "[embed]";
+        }
+        if (msg.reply_content.size() > 90) msg.reply_content.resize(90);
+        msg.has_reply = true;
     }
-
-    m.attachments = parse_attachments_raw(start, end);
-    return m;
+    return msg;
 }
 
 static std::vector<std::pair<std::string,std::string>>
@@ -373,6 +530,47 @@ static void apply_mention_replacements(
     }
 }
 
+static void apply_misc_replacements(std::string &c,
+        const std::unordered_map<std::string, std::string> &chan_names) {
+    size_t pos = 0;
+    while ((pos = c.find("<", pos)) != std::string::npos) {
+        size_t close = c.find('>', pos);
+        if (close == std::string::npos || close - pos > 64) { pos++; continue; }
+        std::string inner = c.substr(pos + 1, close - pos - 1);
+        std::string rep;
+        bool matched = false;
+        if (inner.size() > 2 && inner[0] == '@' && inner[1] == '&') {
+            rep = "@role"; matched = true;
+        } else if (inner.size() > 1 && inner[0] == '#') {
+            bool digits = true;
+            for (size_t i = 1; i < inner.size(); i++) if (inner[i] < '0' || inner[i] > '9') digits = false;
+            if (digits) {
+                auto it = chan_names.find(inner.substr(1));
+                rep = "#" + (it != chan_names.end() ? it->second : std::string("channel"));
+                matched = true;
+            }
+        } else if (inner.size() > 2 && inner[0] == 't' && inner[1] == ':') {
+            long long ts = atoll(inner.c_str() + 2);
+            if (ts > 0) {
+                time_t tt = (time_t)ts;
+                struct tm *tmv = gmtime(&tt);
+                if (tmv) {
+                    char buf[40];
+                    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M UTC", tmv);
+                    rep = buf;
+                    matched = true;
+                }
+            }
+        }
+        if (matched) {
+            c.replace(pos, close - pos + 1, rep);
+            pos += rep.size();
+        } else {
+            pos++;
+        }
+    }
+}
+
 static std::string safe_str(cJSON *j, const char *key) {
     if (!j) return {};
     cJSON *item = cJSON_GetObjectItem(j, key);
@@ -390,8 +588,70 @@ static int safe_int(cJSON *j, const char *key, int def = 0) {
 static User    parse_user(cJSON *j);
 static Message parse_message(cJSON *j);
 
+static bool is_listed_channel_type(int t) {
+    return t == 0 || t == 4 || t == 5 || t == 15 || t == 16;
+}
+
+static void organize_channels(std::vector<Channel> &chans) {
+    auto by_pos = [](const Channel &a, const Channel &b) {
+        if (a.position != b.position) return a.position < b.position;
+        return a.id < b.id;
+    };
+    std::unordered_set<std::string> cat_ids;
+    for (const auto &c : chans)
+        if (c.type == ChannelType::GUILD_CATEGORY) cat_ids.insert(c.id);
+    std::vector<Channel> cats, loose;
+    std::unordered_map<std::string, std::vector<Channel>> kids;
+    for (const auto &c : chans) {
+        if (c.type == ChannelType::GUILD_CATEGORY) cats.push_back(c);
+        else if (!c.parent_id.empty() && cat_ids.count(c.parent_id)) kids[c.parent_id].push_back(c);
+        else loose.push_back(c);
+    }
+    std::sort(loose.begin(), loose.end(), by_pos);
+    std::sort(cats.begin(), cats.end(), by_pos);
+    std::vector<Channel> out;
+    out.reserve(chans.size());
+    for (auto &c : loose) out.push_back(std::move(c));
+    for (auto &cat : cats) {
+        auto it = kids.find(cat.id);
+        if (it == kids.end() || it->second.empty()) continue;
+        std::sort(it->second.begin(), it->second.end(), by_pos);
+        out.push_back(cat);
+        for (auto &k : it->second) out.push_back(std::move(k));
+    }
+    chans = std::move(out);
+}
+
+static bool snowflake_greater(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) return a.size() > b.size();
+    return a > b;
+}
+
+static std::string jv_idstr(JV v) {
+    if (!v.ok()) return {};
+    if (*v.s == '"') return jv_string_value(v);
+    return std::string(v.s, v.e);
+}
+
+static void parse_guild_order(const std::string &json, std::vector<std::string> &out) {
+    JV root; root.s = json.c_str(); root.e = root.s + json.size();
+    JV folders = jv_get(root, "guild_folders");
+    jv_each(folders, [&](JV f) {
+        jv_each(jv_get(f, "guild_ids"), [&](JV g) {
+            std::string id = jv_idstr(g);
+            if (!id.empty()) out.push_back(id);
+        });
+    });
+    if (out.empty()) {
+        jv_each(jv_get(root, "guild_positions"), [&](JV g) {
+            std::string id = jv_idstr(g);
+            if (!id.empty()) out.push_back(id);
+        });
+    }
+}
+
 static std::string channel_cache_path(const std::string &guild_id) {
-    return std::string(CACHE_DIR) + "/" + guild_id + ".ch";
+    return std::string(CACHE_DIR) + "/" + guild_id + ".c2";
 }
 
 static void save_channel_cache(const std::string &guild_id,
@@ -640,7 +900,7 @@ static std::vector<Channel> parse_channels_from_str(std::string &json,
             }
         }
 
-        if (ch_type != 0 && ch_type != 5 && ch_type != 15 && ch_type != 16) continue;
+        if (!is_listed_channel_type(ch_type)) continue;
 
         if (!user_can_view_channel(start, p, guild_id, user_id, user_roles)) continue;
 
@@ -663,69 +923,32 @@ static std::vector<Channel> parse_channels_from_str(std::string &json,
 
 static std::vector<Channel> parse_dm_channels_from_str(const std::string &json) {
     std::vector<Channel> out;
-    const char *p = json.c_str(), *end = p + json.size();
-    while (p < end && *p != '[') p++;
-    if (p >= end) return out;
-    p++;
-
-    while (p < end) {
-        while (p < end && (*p==' '||*p=='\t'||*p=='\r'||*p=='\n'||*p==',')) p++;
-        if (p >= end || *p != '{') break;
-        const char *start = p;
-        int depth = 0; bool in_str = false;
-        while (p < end) {
-            char c = *p;
-            if (in_str) {
-                if (c=='\\') { p++; if (p<end) p++; continue; }
-                if (c=='"')  { in_str=false; p++; continue; }
-            } else {
-                if (c=='"')  { in_str=true;  p++; continue; }
-                if (c=='{')  { depth++; p++; continue; }
-                if (c=='}')  { depth--; p++; if (depth==0) break; continue; }
-            }
-            p++;
-        }
-        int type = json_int_field(start, p, "type", -1);
-        if (type != 1 && type != 3) continue;
-
+    JV root; root.s = json.c_str(); root.e = root.s + json.size();
+    while (root.s < root.e && *root.s != '[') root.s++;
+    jv_each(root, [&](JV o) {
+        int type = jv_int(jv_get(o, "type"), -1);
+        if (type != 1 && type != 3) return;
         Channel ch;
         ch.type = (ChannelType)type;
-        ch.id   = json_str_field(start, p, "id");
-        ch.name = json_str_field(start, p, "name");
-
+        ch.id   = jget_str(o, "id");
+        ch.name = jget_str(o, "name");
+        ch.last_message_id = jget_str(o, "last_message_id");
         if (ch.name.empty()) {
-
-            const char rn[] = "\"recipients\":[";
-            const size_t rnl = sizeof(rn) - 1;
-            const char *rp = start;
-            while (rp + (ptrdiff_t)rnl <= p && memcmp(rp, rn, rnl) != 0) rp++;
-            if (rp + (ptrdiff_t)rnl <= p) {
-                rp += rnl;
-                while (rp < p && (*rp==' '||*rp=='\t'||*rp=='\r'||*rp=='\n')) rp++;
-                if (rp < p && *rp == '{') {
-                    const char *rs = rp;
-                    int rd = 0; bool ri = false;
-                    while (rp < p) {
-                        char c = *rp;
-                        if (ri) {
-                            if (c=='\\') { rp++; if (rp<p) rp++; continue; }
-                            if (c=='"')  { ri=false; rp++; continue; }
-                        } else {
-                            if (c=='"')  { ri=true;  rp++; continue; }
-                            if (c=='{')  { rd++; rp++; continue; }
-                            if (c=='}')  { rd--; rp++; if (!rd) break; continue; }
-                        }
-                        rp++;
-                    }
-                    ch.name = json_str_field(rs, rp, "global_name");
-                    if (ch.name.empty()) ch.name = json_str_field(rs, rp, "username");
-                }
-            }
+            jv_each(jv_get(o, "recipients"), [&](JV r) {
+                std::string n = jget_str(r, "global_name");
+                if (n.empty()) n = jget_str(r, "username");
+                if (n.empty()) return;
+                if (!ch.name.empty()) ch.name += ", ";
+                ch.name += n;
+            });
         }
-
-        if (!ch.id.empty() && !ch.name.empty())
-            out.push_back(ch);
-    }
+        if (ch.id.empty()) return;
+        if (ch.name.empty()) ch.name = "Unknown";
+        out.push_back(std::move(ch));
+    });
+    std::stable_sort(out.begin(), out.end(), [](const Channel &a, const Channel &b) {
+        return snowflake_greater(a.last_message_id, b.last_message_id);
+    });
     WHBLogPrintf("Client: parsed %zu DM channels", out.size());
     return out;
 }
@@ -750,6 +973,12 @@ bool Client::init() {
         WHBLogPrintf("Client: logged in as %s#%s",
                      state_.self.username.c_str(),
                      state_.self.discriminator.c_str());
+    }
+
+    {
+        std::string settings = rest_->get("/users/@me/settings");
+        if (!settings.empty()) parse_guild_order(settings, guild_order_);
+        WHBLogPrintf("Client: guild order entries: %zu", guild_order_.size());
     }
 
     if (!gateway_->connect()) {
@@ -847,6 +1076,7 @@ void Client::handle_ready(const std::string &json) {
             Guild guild;
             guild.id        = json_str_field(gs, ge, "id");
             guild.name      = json_str_field(gs, ge, "name");
+            guild.icon      = json_str_field(gs, ge, "icon");
             guild.available = !json_bool_field(gs, ge, "unavailable", false);
             if (guild.id.empty()) continue;
             guilds.push_back(guild);
@@ -877,8 +1107,7 @@ void Client::handle_ready(const std::string &json) {
                         cp++;
                     }
                     int ch_type = json_int_field(cs, cp, "type", -1);
-                    if (ch_type != 0 && ch_type != 5 && ch_type != 15 && ch_type != 16)
-                        continue;
+                    if (!is_listed_channel_type(ch_type)) continue;
                     Channel ch;
                     ch.type      = (ChannelType)ch_type;
                     ch.guild_id  = guild.id;
@@ -890,8 +1119,7 @@ void Client::handle_ready(const std::string &json) {
                         chans.push_back(ch);
                 }
                 if (!chans.empty()) {
-                    std::sort(chans.begin(), chans.end(),
-                        [](const Channel &a, const Channel &b){ return a.position < b.position; });
+                    organize_channels(chans);
                     ch_cache[guild.id] = std::move(chans);
                 }
             }
@@ -900,7 +1128,10 @@ void Client::handle_ready(const std::string &json) {
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (!guilds.empty()) state_.guilds = std::move(guilds);
+        if (!guilds.empty()) {
+            apply_guild_order(guilds);
+            state_.guilds = std::move(guilds);
+        }
         for (auto &kv : ch_cache) guild_channels_cache_[kv.first] = std::move(kv.second);
         WHBLogPrintf("Client: READY — %zu guilds, %zu channel caches",
                      state_.guilds.size(), guild_channels_cache_.size());
@@ -915,6 +1146,11 @@ void Client::handle_message_create(const std::string &json) {
     auto mentions = parse_mentions_from_raw(p, end);
     Message msg = parse_message_raw(p, end);
     apply_mention_replacements(msg.content, mentions);
+    {
+        auto cn = channel_name_map();
+        apply_misc_replacements(msg.content, cn);
+        apply_misc_replacements(msg.reply_content, cn);
+    }
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -929,18 +1165,27 @@ void Client::handle_message_create(const std::string &json) {
 
 void Client::handle_message_update(const std::string &json) {
     const char *p = json.c_str(), *end = p + json.size();
-    std::string id         = json_str_field(p, end, "id");
-    std::string channel_id = json_str_field(p, end, "channel_id");
-    std::string content    = json_str_field(p, end, "content");
-    if (channel_id == state_.selected_channel_id) {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        for (auto &msg : state_.messages) {
-            if (msg.id == id) {
-                if (!content.empty()) msg.content = content;
-                msg.edited = true;
-                break;
-            }
-        }
+    JV top; top.s = p; top.e = end;
+    while (top.s < top.e && *top.s != '{') top.s++;
+    Message um = parse_message_raw(p, end);
+    if (um.id.empty()) return;
+    bool has_content = jv_get(top, "content").ok();
+    bool has_embeds  = jv_get(top, "embeds").ok();
+    bool has_react   = jv_get(top, "reactions").ok();
+    if (has_content) {
+        auto mentions = parse_mentions_from_raw(p, end);
+        apply_mention_replacements(um.content, mentions);
+        auto cn = channel_name_map();
+        apply_misc_replacements(um.content, cn);
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (um.channel_id != state_.selected_channel_id) return;
+    for (auto &msg : state_.messages) {
+        if (msg.id != um.id) continue;
+        if (has_content) { msg.content = um.content; msg.edited = true; }
+        if (has_embeds)  msg.embeds = um.embeds;
+        if (has_react)   msg.reactions = um.reactions;
+        break;
     }
 }
 
@@ -963,6 +1208,7 @@ void Client::handle_guild_create(const std::string &json) {
     Guild guild;
     guild.id        = json_str_field(p, end, "id");
     guild.name      = json_str_field(p, end, "name");
+    guild.icon      = json_str_field(p, end, "icon");
     guild.available = !json_bool_field(p, end, "unavailable", false);
     if (guild.id.empty()) return;
 
@@ -992,7 +1238,7 @@ void Client::handle_guild_create(const std::string &json) {
                 cp++;
             }
             int ch_type = json_int_field(cs, cp, "type", -1);
-            if (ch_type != 0 && ch_type != 5 && ch_type != 15 && ch_type != 16) continue;
+            if (!is_listed_channel_type(ch_type)) continue;
             Channel ch;
             ch.type      = (ChannelType)ch_type;
             ch.guild_id  = guild.id;
@@ -1003,8 +1249,7 @@ void Client::handle_guild_create(const std::string &json) {
             if (!ch.id.empty() && !ch.name.empty())
                 chans.push_back(ch);
         }
-        std::sort(chans.begin(), chans.end(),
-            [](const Channel &a, const Channel &b){ return a.position < b.position; });
+        organize_channels(chans);
         WHBLogPrintf("GW GUILD_CREATE %s: %zu text channels", guild.id.c_str(), chans.size());
     }
 
@@ -1014,7 +1259,10 @@ void Client::handle_guild_create(const std::string &json) {
         for (auto &g : state_.guilds) {
             if (g.id == guild.id) { g = guild; found = true; break; }
         }
-        if (!found) state_.guilds.push_back(guild);
+        if (!found) {
+            state_.guilds.push_back(guild);
+            apply_guild_order(state_.guilds);
+        }
         if (!chans.empty()) {
             guild_channels_cache_[guild.id] = chans;
             if (guild.id == state_.selected_guild_id)
@@ -1029,7 +1277,7 @@ void Client::handle_channel_create(const std::string &json) {
     const char *p = json.c_str(), *end = p + json.size();
     int ch_type = json_int_field(p, end, "type", -1);
 
-    if (ch_type != 0 && ch_type != 5 && ch_type != 15 && ch_type != 16) return;
+    if (!is_listed_channel_type(ch_type)) return;
 
     Channel ch;
     ch.type      = (ChannelType)ch_type;
@@ -1048,6 +1296,8 @@ void Client::handle_channel_create(const std::string &json) {
             if (c.id == ch.id) { c = ch; found = true; break; }
         }
         if (!found) state_.channels.push_back(ch);
+        organize_channels(state_.channels);
+        guild_channels_cache_[ch.guild_id] = state_.channels;
         if (on_channel_update) on_channel_update(ch);
     }
 }
@@ -1099,6 +1349,7 @@ bool Client::fetch_guilds() {
         if (!g.id.empty()) guilds.push_back(std::move(g));
     }
 
+    apply_guild_order(guilds);
     std::lock_guard<std::mutex> lock(state_mutex_);
     state_.guilds = std::move(guilds);
     return true;
@@ -1140,8 +1391,7 @@ bool Client::fetch_channels(const std::string &guild_id) {
         return false;
     }
 
-    std::sort(chans.begin(), chans.end(),
-        [](const Channel &a, const Channel &b){ return a.position < b.position; });
+    organize_channels(chans);
 
     WHBLogPrintf("Client: REST channels for %s: %zu", guild_id.c_str(), chans.size());
 
@@ -1206,11 +1456,57 @@ static std::string json_escape(const std::string &s) {
     return out;
 }
 
-bool Client::send_message(const std::string &channel_id, const std::string &content) {
-    std::string body = "{\"content\":\"" + json_escape(content) + "\"}";
+bool Client::send_message(const std::string &channel_id, const std::string &content,
+                          const std::string &reply_to) {
+    std::string body = "{\"content\":\"" + json_escape(content) + "\"";
+    if (!reply_to.empty())
+        body += ",\"message_reference\":{\"message_id\":\"" + reply_to + "\"}";
+    body += "}";
     std::string ep = "/channels/" + channel_id + "/messages";
     rest_->post(ep, body.c_str());
     return rest_->last_http_code() == 200;
+}
+
+bool Client::delete_message(const std::string &channel_id, const std::string &message_id) {
+    rest_->del("/channels/" + channel_id + "/messages/" + message_id);
+    int code = rest_->last_http_code();
+    return code == 204 || code == 200;
+}
+
+bool Client::add_reaction(const std::string &channel_id, const std::string &message_id,
+                          const std::string &emoji_encoded) {
+    rest_->put("/channels/" + channel_id + "/messages/" + message_id +
+               "/reactions/" + emoji_encoded + "/@me");
+    int code = rest_->last_http_code();
+    return code == 204 || code == 200;
+}
+
+std::string Client::display_name_for(const std::string &user_id) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (auto it = state_.messages.rbegin(); it != state_.messages.rend(); ++it) {
+        if (it->author.id == user_id)
+            return it->author.global_name.empty() ? it->author.username : it->author.global_name;
+    }
+    return {};
+}
+
+std::unordered_map<std::string, std::string> Client::channel_name_map() {
+    std::unordered_map<std::string, std::string> m;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (const auto &c : state_.channels) m[c.id] = c.name;
+    return m;
+}
+
+void Client::apply_guild_order(std::vector<Guild> &guilds) const {
+    if (guild_order_.empty()) return;
+    std::unordered_map<std::string, int> idx;
+    for (size_t i = 0; i < guild_order_.size(); i++) idx[guild_order_[i]] = (int)i;
+    std::stable_sort(guilds.begin(), guilds.end(), [&](const Guild &a, const Guild &b) {
+        auto ia = idx.find(a.id), ib = idx.find(b.id);
+        int ka = ia == idx.end() ? -1 : ia->second;
+        int kb = ib == idx.end() ? -1 : ib->second;
+        return ka < kb;
+    });
 }
 
 void Client::channel_worker() {
@@ -1290,8 +1586,7 @@ void Client::channel_worker() {
             WHBLogPrintf("Client worker: %zu -> %zu bytes for %s", before, json.size(), guild_id.c_str());
 
             auto chans = parse_channels_from_str(json, guild_id, user_id, user_roles);
-            std::sort(chans.begin(), chans.end(),
-                [](const Channel &a, const Channel &b){ return a.position < b.position; });
+            organize_channels(chans);
             WHBLogPrintf("Client worker: %zu channels for %s", chans.size(), guild_id.c_str());
             if (!chans.empty()) save_channel_cache(guild_id, chans);
 
@@ -1325,21 +1620,18 @@ void Client::channel_worker() {
             auto mentions = parse_mentions_from_raw(json.c_str(), json.c_str() + json.size());
 
             strip_object_key(json, "thread");
-            strip_object_key(json, "referenced_message");
             strip_object_key(json, "interaction_metadata");
             strip_object_key(json, "call");
             strip_object_key(json, "application");
             strip_object_key(json, "poll");
-            strip_array_key(json, "embeds");
+            strip_object_key(json, "video");
             strip_array_key(json, "components");
-            strip_array_key(json, "reactions");
             strip_array_key(json, "mentions");
             strip_array_key(json, "sticker_items");
             strip_array_key(json, "message_snapshots");
             strip_array_key(json, "role_subscription_data");
             strip_string_key(json, "waveform");
             strip_string_key(json, "placeholder");
-            strip_string_key(json, "proxy_url");
             for (char &c : json) if (c == '\0') c = ' ';
 
             {
@@ -1516,6 +1808,13 @@ bool Client::drain_message_result() {
         for (auto &m : msgs)
             apply_mention_replacements(m.content, mentions);
     }
+    {
+        auto cn = channel_name_map();
+        for (auto &m : msgs) {
+            apply_misc_replacements(m.content, cn);
+            apply_misc_replacements(m.reply_content, cn);
+        }
+    }
 
     bool is_refresh = msg_soft_refresh_.exchange(false);
     {
@@ -1525,6 +1824,16 @@ bool Client::drain_message_result() {
 
                 std::unordered_set<std::string> seen;
                 seen.reserve(state_.messages.size());
+                std::unordered_map<std::string, const Message *> fresh;
+                for (const auto &m : msgs) fresh[m.id] = &m;
+                for (auto &old : state_.messages) {
+                    auto it = fresh.find(old.id);
+                    if (it == fresh.end()) continue;
+                    old.reactions = it->second->reactions;
+                    old.embeds    = it->second->embeds;
+                    old.content   = it->second->content;
+                    old.edited    = it->second->edited;
+                }
                 for (const auto &m : state_.messages) seen.insert(m.id);
                 for (auto &m : msgs) {
                     if (!seen.count(m.id))
